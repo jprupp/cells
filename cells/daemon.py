@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 import shutil
 import signal
@@ -33,6 +34,7 @@ class CellsDaemon:
         transport: WorkerTransport | None = None,
         tick_interval: float = 2.0,
         sample_interval: float = 10.0,
+        async_ops: bool = True,
     ):
         self.paths = paths
         self.db = Database(paths)
@@ -43,6 +45,7 @@ class CellsDaemon:
         self.web_sock = web_sock
         self.tick_interval = tick_interval
         self.sample_interval = sample_interval
+        self.async_ops = async_ops
 
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -53,6 +56,13 @@ class CellsDaemon:
         self._assigned_vcpus: dict[str, int] = {}
         self._unreachable_backoff: dict[str, float] = {}
         self._unreachable_next: dict[str, float] = {}
+        self._inflight_stage: set[str] = set()
+        self._inflight_collect: set[str] = set()
+        self._futures: set[Future[Any]] = set()
+        self._pool = ThreadPoolExecutor(
+            max_workers=max(8, len(self.hosts) * 4),
+            thread_name_prefix="cells-io",
+        )
         self._http: UnixHTTPServer | None = None
         self._web_http: UnixHTTPServer | None = None
 
@@ -69,6 +79,38 @@ class CellsDaemon:
     def wake(self) -> None:
         self._wake.set()
 
+    def _submit_bg(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+        if not self.async_ops:
+            fn(*args, **kwargs)
+            return
+        fut = self._pool.submit(fn, *args, **kwargs)
+        with self._op_lock:
+            self._futures.add(fut)
+
+        def _done(f: Future[Any]) -> None:
+            with self._op_lock:
+                self._futures.discard(f)
+            try:
+                f.result()
+            except Exception as e:
+                print(f"[cells] background op error: {e}", file=sys.stderr, flush=True)
+
+        fut.add_done_callback(_done)
+
+    def wait_inflight(self, timeout: float = 30.0) -> None:
+        """Wait for all in-flight background staging/collecting tasks to finish (used by tests & shutdown)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._op_lock:
+                pending = list(self._futures)
+            if not pending:
+                return
+            rem = max(0.01, deadline - time.monotonic())
+            for f in pending:
+                f.result(timeout=rem)
+            if time.monotonic() >= deadline:
+                return
+
     def _active_by_host(self, probes: dict[str, dict[str, Any]]) -> dict[str, list[ActiveJob]]:
         by_host: dict[str, list[ActiveJob]] = {h.name: [] for h in self.hosts}
         active_rows = self.db.active_jobs()
@@ -77,6 +119,9 @@ class CellsDaemon:
             if stale not in active_ids:
                 self._assigned_vcpus.pop(stale, None)
         for row in active_rows:
+            # Collecting jobs have already exited on the worker and freed their CPU/RAM slot.
+            if row.get("state") == "collecting":
+                continue
             hname = row.get("host")
             if not hname:
                 continue
@@ -100,43 +145,65 @@ class CellsDaemon:
 
     def _probe_hosts(self, host_names: list[str], *, force: bool = False) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
-        active_by_host = self._active_by_host(self._probes)
-        for name in host_names:
-            host = self.host_by_name.get(name)
-            if not host:
-                continue
-            has_active = bool(active_by_host.get(name))
-            if not force and not has_active and self._unreachable_next.get(name, 0.0) > now:
-                continue
-            probe = self.transport.probe(host)
-            self._probes[name] = probe
-            if probe.get("reachable"):
-                self._unreachable_backoff.pop(name, None)
-                self._unreachable_next.pop(name, None)
-            else:
-                backoff = min(self._unreachable_backoff.get(name, 5.0) * 2.0, 120.0)
-                self._unreachable_backoff[name] = backoff
-                self._unreachable_next[name] = now + backoff
+        hosts_to_probe: list[HostConfig] = []
+        with self._op_lock:
+            active_by_host = self._active_by_host(self._probes)
+            for name in host_names:
+                host = self.host_by_name.get(name)
+                if not host:
+                    continue
+                has_active = bool(active_by_host.get(name))
+                if not force and not has_active and self._unreachable_next.get(name, 0.0) > now:
+                    continue
+                hosts_to_probe.append(host)
 
-            wall_now = time.time()
-            if force or (wall_now - self._last_sample_ts.get(name, 0.0)) >= self.sample_interval:
-                self._last_sample_ts[name] = wall_now
-                active_for_host = self._active_by_host(self._probes).get(name, [])
-                self.db.record_worker_sample(
-                    {
-                        "ts": wall_now,
-                        "host": name,
-                        "reachable": bool(probe.get("reachable")),
-                        "mem_available_mb": probe.get("mem_available_mb"),
-                        "unfaulted_mb": round(unfaulted_mem_mb(active_for_host), 2),
-                        "load1": probe.get("load1"),
-                        "spool_free_gb": probe.get("spool_free_gb"),
-                        "active_jobs": len(active_for_host),
-                        "on_battery": probe.get("on_battery"),
-                        "network_ok": probe.get("network_ok"),
-                    }
-                )
-        return dict(self._probes)
+        # Probe outside _op_lock (and in parallel when multiple hosts are due)
+        results: dict[str, dict[str, Any]] = {}
+        if len(hosts_to_probe) > 1 and self.async_ops:
+            futs = {self._pool.submit(self.transport.probe, h): h.name for h in hosts_to_probe}
+            for f, name in futs.items():
+                try:
+                    results[name] = f.result()
+                except Exception as e:
+                    results[name] = {"host": name, "reachable": False, "unreachable": True, "error": str(e)}
+        else:
+            for h in hosts_to_probe:
+                try:
+                    results[h.name] = self.transport.probe(h)
+                except Exception as e:
+                    results[h.name] = {"host": h.name, "reachable": False, "unreachable": True, "error": str(e)}
+
+        now2 = time.monotonic()
+        wall_now = time.time()
+        with self._op_lock:
+            for name, probe in results.items():
+                self._probes[name] = probe
+                if probe.get("reachable"):
+                    self._unreachable_backoff.pop(name, None)
+                    self._unreachable_next.pop(name, None)
+                else:
+                    backoff = min(self._unreachable_backoff.get(name, 5.0) * 2.0, 120.0)
+                    self._unreachable_backoff[name] = backoff
+                    self._unreachable_next[name] = now2 + backoff
+
+                if force or (wall_now - self._last_sample_ts.get(name, 0.0)) >= self.sample_interval:
+                    self._last_sample_ts[name] = wall_now
+                    active_for_host = self._active_by_host(self._probes).get(name, [])
+                    self.db.record_worker_sample(
+                        {
+                            "ts": wall_now,
+                            "host": name,
+                            "reachable": bool(probe.get("reachable")),
+                            "mem_available_mb": probe.get("mem_available_mb"),
+                            "unfaulted_mb": round(unfaulted_mem_mb(active_for_host), 2),
+                            "load1": probe.get("load1"),
+                            "spool_free_gb": probe.get("spool_free_gb"),
+                            "active_jobs": len(active_for_host),
+                            "on_battery": probe.get("on_battery"),
+                            "network_ok": probe.get("network_ok"),
+                        }
+                    )
+            return dict(self._probes)
 
     def _cleanup_staging(self) -> None:
         if not self.paths.staging.is_dir():
@@ -160,44 +227,54 @@ class CellsDaemon:
             if not active:
                 return
             hosts_needed = sorted({j["host"] for j in active if j.get("host")})
-            probes = self._probe_hosts(hosts_needed, force=True)
+        probes = self._probe_hosts(hosts_needed, force=True)
+        with self._op_lock:
             for job in active:
                 self._supervise_one(job, probes)
 
     def cancel_active_job(self, job_id: str) -> None:
+        host: HostConfig | None = None
         with self._op_lock:
             job = self.db.get_job(job_id)
             if not job or job["state"] not in ("staging", "running", "collecting"):
                 return
             hname = job.get("host")
             host = self.host_by_name.get(hname) if hname else None
-            if host:
-                try:
-                    self.transport.cancel_unit(host, job_id)
-                    self.transport.sync_logs(host, job_id)
-                    self.transport.cleanup_run(host, job_id)
-                except Exception:
-                    pass
             self.db.update_job_state(job_id, "canceled", reason="user_cancel")
             self.db.cascade_fail_dependents(job_id)
+        if host:
+            try:
+                self.transport.cancel_unit(host, job_id)
+                self.transport.sync_logs(host, job_id)
+                self.transport.cleanup_run(host, job_id)
+            except Exception:
+                pass
+        self.wake()
 
     def hard_pause_host(self, host_name: str) -> None:
+        to_stop: list[tuple[HostConfig, str]] = []
         with self._op_lock:
             host = self.host_by_name.get(host_name)
             for job in self.db.active_jobs(host=host_name):
                 jid = job["id"]
                 manifest = JobManifest.from_dict(job["manifest"])
                 if host:
-                    try:
-                        self.transport.cancel_unit(host, jid)
-                        self.transport.sync_logs(host, jid)
-                        self.transport.cleanup_run(host, jid)
-                    except Exception:
-                        pass
+                    to_stop.append((host, jid))
                 handle_preemption(self.db, jid, manifest, "preempted:manual_pause")
+        for host, jid in to_stop:
+            try:
+                self.transport.cancel_unit(host, jid)
+                self.transport.sync_logs(host, jid)
+                self.transport.cleanup_run(host, jid)
+            except Exception:
+                pass
+        self.wake()
 
     def _supervise_one(self, job: dict[str, Any], probes: dict[str, dict[str, Any]]) -> None:
+        """Called with self._op_lock held. Must not perform blocking SSH/rsync I/O."""
         jid = job["id"]
+        if jid in self._inflight_stage or jid in self._inflight_collect:
+            return
         hname = job.get("host")
         manifest = JobManifest.from_dict(job["manifest"])
         if not hname or hname not in self.host_by_name:
@@ -214,91 +291,177 @@ class CellsDaemon:
         uinfo = (probe.get("units") or {}).get(unit_name)
         active_state = (uinfo or {}).get("active_state")
 
-        try:
-            self.transport.sync_logs(host, jid)
-        except Exception:
-            pass
-
         if active_state in ("active", "activating", "reloading"):
             if job["state"] != "running":
                 self.db.update_job_state(jid, "running", host=hname)
             return
 
-        # Unit finished or vanished -> inspect runner.state and logs
-        self._finalize_job(job, manifest, host, uinfo)
+        # Unit finished or vanished -> transition to collecting & finalize outside _op_lock
+        self.db.update_job_state(jid, "collecting", host=host.name)
+        self._inflight_collect.add(jid)
+        self._submit_bg(self._do_finalize_job, job, manifest, host, uinfo)
 
-    def _finalize_job(
+    def _do_finalize_job(
         self,
         job: dict[str, Any],
         manifest: JobManifest,
         host: HostConfig,
         uinfo: dict[str, Any] | None,
     ) -> None:
+        """Runs outside self._op_lock so log sync, output fetch, and cache publish never stall tick()."""
         jid = job["id"]
-        self.db.update_job_state(jid, "collecting", host=host.name)
         try:
-            self.transport.sync_logs(host, jid)
-            rstate = self.transport.read_runner_state(host, jid)
-        except Exception:
-            self._cooldown_until[host.name] = time.monotonic() + 30.0
-            handle_preemption(self.db, jid, manifest, "preempted:host_lost")
-            return
-
-        if rstate and rstate.startswith("preempted:"):
-            self._safe_cleanup(host, jid)
-            self._cooldown_until[host.name] = time.monotonic() + 30.0
-            handle_preemption(self.db, jid, manifest, rstate)
-            return
-
-        if rstate and rstate.startswith("timed_out:"):
-            self._safe_cleanup(host, jid)
-            self.db.update_job_state(jid, "timed_out", reason=rstate)
-            self.db.cascade_fail_dependents(jid)
-            return
-
-        if rstate is None and uinfo is None:
-            # Host rebooted or unit vanished before runner even wrote state
-            self._safe_cleanup(host, jid)
-            self._cooldown_until[host.name] = time.monotonic() + 30.0
-            handle_preemption(self.db, jid, manifest, "preempted:unit_vanished")
-            return
-
-        store = self.paths.job_store(jid)
-        job_log = (store / "job.log").read_bytes() if (store / "job.log").is_file() else b""
-        console_log = (store / "console.log").read_bytes() if (store / "console.log").is_file() else b""
-
-        if manifest.runtime == "container" and rstate and rstate.startswith("container_exit:"):
             try:
-                exit_code: int | None = int(rstate.split(":", 1)[1])
-            except ValueError:
-                exit_code = None
-        else:
-            exit_code = parse_exit_sentinel(job_log, console_log)
-
-        if exit_code == 0:
-            try:
-                if manifest.outputs_enabled:
-                    self.transport.collect_outputs(host, jid)
-                if manifest.cache_publish:
-                    self._publish_job_overlay(job, manifest, host)
-            except Exception as e:
-                self._safe_cleanup(host, jid)
-                self.db.update_job_state(jid, "failed", exit_code=0, reason=f"collect_error:{e}")
-                self.db.cascade_fail_dependents(jid)
+                self.transport.sync_logs(host, jid)
+                rstate = self.transport.read_runner_state(host, jid)
+            except Exception:
+                with self._op_lock:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["state"] != "canceled":
+                        self._cooldown_until[host.name] = time.monotonic() + 30.0
+                        handle_preemption(self.db, jid, manifest, "preempted:host_lost")
                 return
-            self._safe_cleanup(host, jid)
-            self.db.update_job_state(jid, "succeeded", exit_code=0, reason="ok")
-            return
 
-        self._safe_cleanup(host, jid)
-        if exit_code is not None:
-            reason = f"exit_code:{exit_code}"
-        elif manifest.runtime == "container":
-            reason = f"container_aborted:{rstate or 'unknown'}"
-        else:
-            reason = "missing_exit_sentinel"
-        self.db.update_job_state(jid, "failed", exit_code=exit_code, reason=reason)
-        self.db.cascade_fail_dependents(jid)
+            if rstate and rstate.startswith("preempted:"):
+                self._safe_cleanup(host, jid)
+                with self._op_lock:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["state"] != "canceled":
+                        self._cooldown_until[host.name] = time.monotonic() + 30.0
+                        handle_preemption(self.db, jid, manifest, rstate)
+                return
+
+            if rstate and rstate.startswith("timed_out:"):
+                self._safe_cleanup(host, jid)
+                with self._op_lock:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["state"] != "canceled":
+                        self.db.update_job_state(jid, "timed_out", reason=rstate)
+                        self.db.cascade_fail_dependents(jid)
+                return
+
+            if rstate is None and uinfo is None:
+                self._safe_cleanup(host, jid)
+                with self._op_lock:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["state"] != "canceled":
+                        self._cooldown_until[host.name] = time.monotonic() + 30.0
+                        handle_preemption(self.db, jid, manifest, "preempted:unit_vanished")
+                return
+
+            store = self.paths.job_store(jid)
+            job_log = (store / "job.log").read_bytes() if (store / "job.log").is_file() else b""
+            console_log = (store / "console.log").read_bytes() if (store / "console.log").is_file() else b""
+
+            if manifest.runtime == "container" and rstate and rstate.startswith("container_exit:"):
+                try:
+                    exit_code: int | None = int(rstate.split(":", 1)[1])
+                except ValueError:
+                    exit_code = None
+            else:
+                exit_code = parse_exit_sentinel(job_log, console_log)
+
+            if exit_code == 0:
+                try:
+                    if manifest.outputs_enabled:
+                        self.transport.collect_outputs(host, jid)
+                    if manifest.cache_publish:
+                        self._publish_job_overlay(job, manifest, host)
+                except Exception as e:
+                    self._safe_cleanup(host, jid)
+                    with self._op_lock:
+                        cur = self.db.get_job(jid)
+                        if cur and cur["state"] != "canceled":
+                            self.db.update_job_state(jid, "failed", exit_code=0, reason=f"collect_error:{e}")
+                            self.db.cascade_fail_dependents(jid)
+                    return
+                self._safe_cleanup(host, jid)
+                with self._op_lock:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["state"] != "canceled":
+                        self.db.update_job_state(jid, "succeeded", exit_code=0, reason="ok")
+                return
+
+            self._safe_cleanup(host, jid)
+            if exit_code is not None:
+                reason = f"exit_code:{exit_code}"
+            elif manifest.runtime == "container":
+                reason = f"container_aborted:{rstate or 'unknown'}"
+            else:
+                reason = "missing_exit_sentinel"
+            with self._op_lock:
+                cur = self.db.get_job(jid)
+                if cur and cur["state"] != "canceled":
+                    self.db.update_job_state(jid, "failed", exit_code=exit_code, reason=reason)
+                    self.db.cascade_fail_dependents(jid)
+        finally:
+            with self._op_lock:
+                self._inflight_collect.discard(jid)
+            self.wake()
+
+    def _do_stage_and_launch(
+        self,
+        host: HostConfig,
+        jid: str,
+        manifest: JobManifest,
+        *,
+        image_sha: str | None,
+        chain_shas: list[str],
+        bundle_base_qcow2: Path | None,
+        seed_iso_path: Path | None,
+        inputs_iso_path: Path | None,
+        image_kind: str,
+        inputs_tar_path: Path | None,
+        assigned_vcpus: int,
+        temps: list[Path],
+    ) -> None:
+        """Runs outside self._op_lock so multi-GB rsync staging never stalls other workers or reaping."""
+        launch_err: Exception | None = None
+        try:
+            self.transport.stage_and_launch(
+                host,
+                jid,
+                manifest,
+                image_sha=image_sha,
+                chain_shas=chain_shas,
+                bundle_base_qcow2=bundle_base_qcow2,
+                seed_iso_path=seed_iso_path,
+                inputs_iso_path=inputs_iso_path,
+                image_kind=image_kind,
+                inputs_tar_path=inputs_tar_path,
+                vcpus_override=assigned_vcpus,
+            )
+        except Exception as e:
+            launch_err = e
+        finally:
+            for tp in temps:
+                tp.unlink(missing_ok=True)
+
+        need_abort_remote = False
+        need_cleanup = False
+        with self._op_lock:
+            self._inflight_stage.discard(jid)
+            cur = self.db.get_job(jid)
+            if cur is None or cur["state"] != "staging":
+                # Canceled or hard-paused while staging was in flight
+                if launch_err is None:
+                    need_abort_remote = True
+                need_cleanup = True
+            elif launch_err is not None:
+                need_cleanup = True
+                self._cooldown_until[host.name] = time.monotonic() + 30.0
+                handle_preemption(self.db, jid, manifest, f"preempted:launch_error:{launch_err}")
+            else:
+                self.db.update_job_state(jid, "running", host=host.name, image_sha256=image_sha)
+
+        if need_abort_remote:
+            try:
+                self.transport.cancel_unit(host, jid)
+            except Exception:
+                pass
+        if need_cleanup:
+            self._safe_cleanup(host, jid)
+        self.wake()
 
     def _publish_job_overlay(self, job: dict[str, Any], manifest: JobManifest, host: HostConfig) -> None:
         assert manifest.cache_publish is not None
@@ -407,30 +570,72 @@ class CellsDaemon:
 
         return image_sha, image_kind, chain, bundle_base, seed_iso, inputs_iso, inputs_tar, temps
 
+    def _sync_running_logs(self, jobs: list[dict[str, Any]], probes: dict[str, dict[str, Any]]) -> None:
+        """Incrementally sync logs for actively running jobs outside self._op_lock."""
+        pairs: list[tuple[HostConfig, str]] = []
+        with self._op_lock:
+            inflight = self._inflight_stage | self._inflight_collect
+        for job in jobs:
+            jid = job["id"]
+            if jid in inflight:
+                continue
+            hname = job.get("host")
+            host = self.host_by_name.get(hname) if hname else None
+            probe = probes.get(hname) if hname else None
+            if not host or not probe or not probe.get("reachable"):
+                continue
+            uinfo = (probe.get("units") or {}).get(f"cells-job-{jid}.service")
+            if (uinfo or {}).get("active_state") in ("active", "activating", "reloading"):
+                pairs.append((host, jid))
+
+        def _sync_one(pair: tuple[HostConfig, str]) -> None:
+            try:
+                self.transport.sync_logs(pair[0], pair[1])
+            except Exception:
+                pass
+
+        if len(pairs) > 1 and self.async_ops:
+            futs = [self._pool.submit(_sync_one, p) for p in pairs]
+            for f in futs:
+                f.result()
+        else:
+            for p in pairs:
+                _sync_one(p)
+
     def tick(self) -> None:
-        """One scheduling + supervision cycle. Probing occurs ONLY when active or runnable jobs exist."""
+        """One non-blocking scheduling + supervision cycle. Probing occurs ONLY when active or runnable jobs exist."""
         with self._op_lock:
             active = self.db.active_jobs()
             queued = self.db.queued_jobs()
             runnable = [j for j in queued if self.db.predecessors_satisfied(j["id"])]
-
             if not active and not runnable:
                 return
-
             if runnable:
                 target_hosts = [h.name for h in self.hosts]
             else:
                 target_hosts = sorted({j["host"] for j in active if j.get("host")})
-            probes = self._probe_hosts(target_hosts)
 
-            # 1. Supervise active jobs first so freed capacity and newly satisfied DAG children are immediately available
+        # Probe due hosts outside _op_lock (in parallel)
+        probes = self._probe_hosts(target_hosts)
+
+        # Sync logs for still-running units outside _op_lock (in parallel)
+        self._sync_running_logs(active, probes)
+
+        # 1. Supervise active jobs under _op_lock (finalization runs asynchronously in _pool)
+        need_full_probe = False
+        with self._op_lock:
             for job in active:
                 self._supervise_one(job, probes)
-
-            # 2. Recompute runnable queued jobs (a parent may have just succeeded above)
             runnable = [j for j in self.db.queued_jobs() if self.db.predecessors_satisfied(j["id"])]
             if runnable and len(probes) < len(self.hosts):
-                probes = self._probe_hosts([h.name for h in self.hosts])
+                need_full_probe = True
+
+        if need_full_probe:
+            probes = self._probe_hosts([h.name for h in self.hosts])
+
+        # 2. Schedule runnable queued jobs under _op_lock (staging/launch runs asynchronously in _pool)
+        with self._op_lock:
+            runnable = [j for j in self.db.queued_jobs() if self.db.predecessors_satisfied(j["id"])]
             active_by_host = self._active_by_host(probes)
             for job in runnable:
                 jid = job["id"]
@@ -444,47 +649,41 @@ class CellsDaemon:
                     self.db.cascade_fail_dependents(jid)
                     continue
 
-                try:
-                    choice = pick_host_with_vcpus(
-                        self.hosts,
-                        self.db,
-                        probes,
-                        manifest,
-                        active_by_host,
-                        image_sha=image_sha,
-                        cooldown_until=self._cooldown_until,
-                    )
-                    if not choice:
-                        continue
-                    host, assigned_vcpus = choice
-                    self.db.update_job_state(jid, "staging", host=host.name, image_sha256=image_sha)
-                    try:
-                        self.transport.stage_and_launch(
-                            host,
-                            jid,
-                            manifest,
-                            image_sha=image_sha,
-                            chain_shas=chain,
-                            bundle_base_qcow2=bundle_base,
-                            seed_iso_path=seed_iso,
-                            inputs_iso_path=inputs_iso,
-                            image_kind=image_kind,
-                            inputs_tar_path=inputs_tar,
-                            vcpus_override=assigned_vcpus,
-                        )
-                    except Exception as e:
-                        self._safe_cleanup(host, jid)
-                        self._cooldown_until[host.name] = time.monotonic() + 30.0
-                        handle_preemption(self.db, jid, manifest, f"preempted:launch_error:{e}")
-                        continue
-                    self.db.update_job_state(jid, "running", host=host.name, image_sha256=image_sha)
-                    self._assigned_vcpus[jid] = assigned_vcpus
-                    active_by_host.setdefault(host.name, []).append(
-                        ActiveJob(jid, assigned_vcpus, manifest.memory_mb, 0.0)
-                    )
-                finally:
+                choice = pick_host_with_vcpus(
+                    self.hosts,
+                    self.db,
+                    probes,
+                    manifest,
+                    active_by_host,
+                    image_sha=image_sha,
+                    cooldown_until=self._cooldown_until,
+                )
+                if not choice:
                     for tp in temps:
                         tp.unlink(missing_ok=True)
+                    continue
+                host, assigned_vcpus = choice
+                self.db.update_job_state(jid, "staging", host=host.name, image_sha256=image_sha)
+                self._assigned_vcpus[jid] = assigned_vcpus
+                self._inflight_stage.add(jid)
+                active_by_host.setdefault(host.name, []).append(
+                    ActiveJob(jid, assigned_vcpus, manifest.memory_mb, 0.0)
+                )
+                self._submit_bg(
+                    self._do_stage_and_launch,
+                    host,
+                    jid,
+                    manifest,
+                    image_sha=image_sha,
+                    chain_shas=chain,
+                    bundle_base_qcow2=bundle_base,
+                    seed_iso_path=seed_iso,
+                    inputs_iso_path=inputs_iso,
+                    image_kind=image_kind,
+                    inputs_tar_path=inputs_tar,
+                    assigned_vcpus=assigned_vcpus,
+                    temps=temps,
+                )
 
     def start_servers(self) -> None:
         self._http = serve_unix(self.sock, self.api, read_only=False)
@@ -513,6 +712,7 @@ class CellsDaemon:
             if self._web_http:
                 self._web_http.shutdown()
                 self._web_http.server_close()
+            self._pool.shutdown(wait=True, cancel_futures=False)
 
     def stop(self) -> None:
         self._stop.set()

@@ -257,15 +257,19 @@ reserve_disk_gb = 20
                 {},
             )
             daemon.tick()
+            daemon.wait_inflight()
             self.assertEqual(daemon.db.get_job(jid)["state"], "running")
             self.assertEqual(daemon.db.get_job(jid)["host"], "laptop")
             self.assertGreaterEqual(len(daemon.db.worker_samples("laptop")), 1)
 
-            # Simulate laptop battery preemption -> requeued and immediately placed onto desktop in same tick
+            # Simulate laptop battery preemption -> requeued and placed onto desktop on next tick
             transport.probes["laptop"]["units"].pop(f"cells-job-{jid}.service")
             transport.probes["laptop"]["on_battery"] = True
             transport.runner_states[jid] = "preempted:battery"
             daemon.tick()
+            daemon.wait_inflight()
+            daemon.tick()
+            daemon.wait_inflight()
             self.assertEqual(daemon.db.get_job(jid)["preemptions"], 1)
             self.assertEqual(daemon.db.get_job(jid)["state"], "running")
             self.assertEqual(daemon.db.get_job(jid)["host"], "desktop")
@@ -273,6 +277,7 @@ reserve_disk_gb = 20
             # Simulate daemon restart while job is still running on desktop
             daemon2 = CellsDaemon(paths, hosts_toml, sock=tmp / "cells2.sock", transport=transport, sample_interval=0.0)
             daemon2.reconcile()
+            daemon2.wait_inflight()
             self.assertEqual(daemon2.db.get_job(jid)["state"], "running")
             self.assertEqual(daemon2.db.get_job(jid)["host"], "desktop")
 
@@ -282,6 +287,7 @@ reserve_disk_gb = 20
             transport.logs[jid] = b"running test...\nCELLS_JOB_EXIT=0\n"
             transport.outputs[jid] = {"result.txt": b"PASS"}
             daemon2.tick()
+            daemon2.wait_inflight()
             final = daemon2.db.get_job(jid)
             self.assertEqual(final["state"], "succeeded")
             self.assertEqual(final["exit_code"], 0)
@@ -380,9 +386,181 @@ avoid_production_ok = false
                 {},
             )
             daemon.tick()
+            daemon.wait_inflight()
             self.assertEqual(daemon.db.get_job(jid)["state"], "running")
             self.assertEqual(daemon.db.get_job(jid)["host"], "hub")
             self.assertEqual(transport.launched_vcpus[jid], 2)
+
+    def test_async_staging_never_blocks_reaping_or_other_workers(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            paths = CellsPaths(tmp / "cells")
+            hosts_toml = tmp / "hosts.toml"
+            hosts_toml.write_text(
+                """
+[[hosts]]
+name = "laptop"
+transport = "ssh"
+ssh_host = "laptop"
+placement_weight = 100
+max_jobs = 1
+max_vcpus = 8
+max_memory_mb = 24576
+reserve_mem_mb = 4096
+reserve_disk_gb = 20
+
+[[hosts]]
+name = "desktop"
+transport = "ssh"
+ssh_host = "desktop"
+placement_weight = 60
+max_jobs = 1
+max_vcpus = 8
+max_memory_mb = 24576
+reserve_mem_mb = 4096
+reserve_disk_gb = 20
+""",
+                encoding="utf-8",
+            )
+            stage_entered = threading.Event()
+            stage_release = threading.Event()
+
+            class GatedTransport(FakeTransport):
+                def stage_and_launch(self, host, job_id, manifest, **kw):
+                    if job_id == "slow-stage":
+                        stage_entered.set()
+                        stage_release.wait(timeout=5.0)
+                    return super().stage_and_launch(host, job_id, manifest, **kw)
+
+            transport = GatedTransport(paths)
+            for h in ("laptop", "desktop"):
+                transport.probes[h] = {
+                    "host": h,
+                    "reachable": True,
+                    "mem_available_mb": 20000,
+                    "load1": 0.3,
+                    "spool_free_gb": 100,
+                    "on_battery": False,
+                    "network_ok": True,
+                    "units": {},
+                    "cached_images": [],
+                }
+            daemon = CellsDaemon(paths, hosts_toml, sock=tmp / "cells.sock", transport=transport, sample_interval=0.0)
+            dummy_img = tmp / "base.qcow2"
+            dummy_img.write_bytes(b"fake-qcow2")
+            import_image(paths, daemon.db, "test/base", dummy_img)
+
+            # Submit slow-stage (goes to laptop) and fast-1 (goes to desktop)
+            for jid in ("slow-stage", "fast-1"):
+                daemon.api.submit_manifest(
+                    f'[job]\nid = "{jid}"\nproject = "t"\n[resources]\nvcpus = 2\nmemory_mb = 2048\ndisk_gb = 8\n[image]\nfrom = "cache:test/base"\n',
+                    {},
+                )
+            t0 = time.monotonic()
+            daemon.tick()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(stage_entered.wait(timeout=2.0))
+
+            # Wait briefly for fast-1 to reach running on desktop while slow-stage is STILL blocked
+            deadline = time.monotonic() + 2.0
+            while daemon.db.get_job("fast-1")["state"] != "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(daemon.db.get_job("slow-stage")["state"], "staging")
+            self.assertEqual(daemon.db.get_job("fast-1")["state"], "running")
+
+            # Finish fast-1 on desktop and submit fast-2 while slow-stage is STILL blocked on laptop
+            transport.probes["desktop"]["units"].pop("cells-job-fast-1.service")
+            transport.runner_states["fast-1"] = "qemu_exit:0"
+            transport.logs["fast-1"] = b"CELLS_JOB_EXIT=0\n"
+            daemon.api.submit_manifest(
+                '[job]\nid = "fast-2"\nproject = "t"\n[resources]\nvcpus = 2\nmemory_mb = 2048\ndisk_gb = 8\n[image]\nfrom = "cache:test/base"\n',
+                {},
+            )
+            t1 = time.monotonic()
+            daemon.tick()
+            self.assertLess(time.monotonic() - t1, 1.0)
+
+            # fast-1 must be reaped AND fast-2 launched on desktop without waiting for slow-stage!
+            deadline = time.monotonic() + 2.0
+            while (
+                daemon.db.get_job("fast-1")["state"] != "succeeded"
+                or daemon.db.get_job("fast-2")["state"] != "running"
+            ) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(daemon.db.get_job("fast-1")["state"], "succeeded")
+            self.assertEqual(daemon.db.get_job("fast-2")["state"], "running")
+            self.assertEqual(daemon.db.get_job("fast-2")["host"], "desktop")
+            self.assertEqual(daemon.db.get_job("slow-stage")["state"], "staging")
+
+            # Release slow-stage and verify it transitions cleanly to running
+            stage_release.set()
+            daemon.wait_inflight()
+            self.assertEqual(daemon.db.get_job("slow-stage")["state"], "running")
+
+    def test_cancel_during_inflight_staging_aborts_remote_unit(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            paths = CellsPaths(tmp / "cells")
+            hosts_toml = tmp / "hosts.toml"
+            hosts_toml.write_text(
+                """
+[[hosts]]
+name = "laptop"
+transport = "ssh"
+ssh_host = "laptop"
+placement_weight = 100
+max_jobs = 1
+max_vcpus = 8
+max_memory_mb = 24576
+reserve_mem_mb = 4096
+reserve_disk_gb = 20
+""",
+                encoding="utf-8",
+            )
+            entered = threading.Event()
+            release = threading.Event()
+
+            class GatedTransport(FakeTransport):
+                def stage_and_launch(self, host, job_id, manifest, **kw):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return super().stage_and_launch(host, job_id, manifest, **kw)
+
+            transport = GatedTransport(paths)
+            transport.probes["laptop"] = {
+                "host": "laptop",
+                "reachable": True,
+                "mem_available_mb": 20000,
+                "load1": 0.3,
+                "spool_free_gb": 100,
+                "on_battery": False,
+                "network_ok": True,
+                "units": {},
+                "cached_images": [],
+            }
+            daemon = CellsDaemon(paths, hosts_toml, sock=tmp / "cells.sock", transport=transport, sample_interval=0.0)
+            dummy_img = tmp / "base.qcow2"
+            dummy_img.write_bytes(b"fake-qcow2")
+            import_image(paths, daemon.db, "test/base", dummy_img)
+
+            daemon.api.submit_manifest(
+                '[job]\nid = "cancel-me"\nproject = "t"\n[resources]\nvcpus = 2\nmemory_mb = 2048\ndisk_gb = 8\n[image]\nfrom = "cache:test/base"\n',
+                {},
+            )
+            daemon.tick()
+            self.assertTrue(entered.wait(timeout=2.0))
+            daemon.cancel_active_job("cancel-me")
+            self.assertEqual(daemon.db.get_job("cancel-me")["state"], "canceled")
+            release.set()
+            daemon.wait_inflight()
+            self.assertEqual(daemon.db.get_job("cancel-me")["state"], "canceled")
+            self.assertIn(("laptop", "cancel-me"), transport.canceled)
+            self.assertIn(("laptop", "cancel-me"), transport.cleaned)
 
     def test_cli_ssh_cmd_uses_controlmaster_and_client_config(self):
         import os

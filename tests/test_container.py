@@ -415,18 +415,23 @@ network = "none"
 
             # Tick 1 launches parent (child waits on after)
             daemon.tick()
+            daemon.wait_inflight()
             self.assertEqual(daemon.db.get_job("pkg-build")["state"], "running")
             self.assertEqual(daemon.db.get_job("pkg-install")["state"], "queued")
 
-            # Finish parent -> collects outputs + publishes OCI archive
+            # Finish parent -> collects outputs + publishes OCI archive asynchronously
             transport.probes["laptop"]["units"].pop("cells-job-pkg-build.service")
             transport.runner_states["pkg-build"] = "container_exit:0"
             transport.logs["pkg-build"] = b"built packages\n"
             transport.outputs["pkg-build"] = {"check.sh": b"#!/bin/sh\necho ok\n"}
             transport.pub_archives["pkg-build"] = _make_tar_bytes({"oci-layout": b'{"imageLayoutVersion":"1.0.0"}'})
             daemon.tick()
-
+            daemon.wait_inflight()
             self.assertEqual(daemon.db.get_job("pkg-build")["state"], "succeeded")
+
+            # Next tick dispatches newly satisfied child
+            daemon.tick()
+            daemon.wait_inflight()
             # Child is now running on laptop using cached OCI archive + merged inputs.tar!
             self.assertEqual(daemon.db.get_job("pkg-install")["state"], "running")
             child_launch = transport.launched[-1]

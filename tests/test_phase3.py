@@ -562,6 +562,136 @@ reserve_disk_gb = 20
             self.assertIn(("laptop", "cancel-me"), transport.canceled)
             self.assertIn(("laptop", "cancel-me"), transport.cleaned)
 
+    def test_stale_probe_never_reaps_just_launched_or_just_collected_job(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            paths = CellsPaths(tmp / "cells")
+            hosts_toml = tmp / "hosts.toml"
+            hosts_toml.write_text(
+                """
+[[hosts]]
+name = "laptop"
+transport = "ssh"
+ssh_host = "laptop"
+placement_weight = 100
+max_jobs = 2
+max_vcpus = 8
+max_memory_mb = 24576
+reserve_mem_mb = 4096
+reserve_disk_gb = 20
+""",
+                encoding="utf-8",
+            )
+            stage_entered = threading.Event()
+            stage_release = threading.Event()
+            probe_can_finish = threading.Event()
+            probe_seen_stale = threading.Event()
+            collect_entered = threading.Event()
+            collect_release = threading.Event()
+            collect_probe_done = threading.Event()
+
+            class RaceTransport(FakeTransport):
+                def __init__(self, p):
+                    super().__init__(p)
+                    self.stage_race = False
+                    self.collect_race = False
+
+                def probe(self, host):
+                    res = super().probe(host)
+                    if self.stage_race:
+                        self.stage_race = False
+                        # Snapshot taken BEFORE stage_and_launch adds the unit!
+                        stage_release.set()
+                        probe_seen_stale.set()
+                        probe_can_finish.wait(timeout=5.0)
+                    elif self.collect_race:
+                        self.collect_race = False
+                        # Snapshot taken while job is still collecting; release finalize mid-probe!
+                        collect_release.set()
+                        collect_probe_done.wait(timeout=5.0)
+                    return res
+
+                def stage_and_launch(self, host, job_id, manifest, **kw):
+                    if job_id == "race-boot":
+                        stage_entered.set()
+                        stage_release.wait(timeout=5.0)
+                    return super().stage_and_launch(host, job_id, manifest, **kw)
+
+                def read_runner_state(self, host, job_id):
+                    if job_id == "race-boot" and collect_entered.is_set() is False and self.runner_states.get(job_id) == "qemu_exit:0":
+                        collect_entered.set()
+                        collect_release.wait(timeout=5.0)
+                    return super().read_runner_state(host, job_id)
+
+            transport = RaceTransport(paths)
+            transport.probes["laptop"] = {
+                "host": "laptop",
+                "reachable": True,
+                "mem_available_mb": 20000,
+                "load1": 0.3,
+                "spool_free_gb": 100,
+                "on_battery": False,
+                "network_ok": True,
+                "units": {},
+                "cached_images": [],
+            }
+            daemon = CellsDaemon(paths, hosts_toml, sock=tmp / "cells.sock", transport=transport, sample_interval=0.0)
+            dummy_img = tmp / "base.qcow2"
+            dummy_img.write_bytes(b"fake-qcow2")
+            import_image(paths, daemon.db, "test/base", dummy_img)
+
+            # 1) Race A: stage_and_launch finishes AFTER tick() took a pre-launch probe snapshot
+            daemon.api.submit_manifest(
+                '[job]\nid = "race-boot"\nproject = "t"\n[resources]\nvcpus = 2\nmemory_mb = 2048\ndisk_gb = 8\n[image]\nfrom = "cache:test/base"\n',
+                {},
+            )
+            daemon.tick()
+            self.assertTrue(stage_entered.wait(timeout=2.0))
+            transport.stage_race = True
+
+            def _wait_launch_then_unblock():
+                probe_seen_stale.wait(timeout=5.0)
+                daemon.wait_inflight(timeout=5.0)
+                probe_can_finish.set()
+
+            t = threading.Thread(target=_wait_launch_then_unblock, daemon=True)
+            t.start()
+            daemon.tick()
+            t.join(timeout=5.0)
+            daemon.wait_inflight()
+            # MUST still be running (NOT falsely reaped as missing_exit_sentinel!)
+            self.assertEqual(daemon.db.get_job("race-boot")["state"], "running")
+
+            # 2) Race B: _do_finalize_job marks succeeded AFTER tick() snapshotted active=[collecting]
+            transport.probes["laptop"]["units"].pop("cells-job-race-boot.service")
+            transport.runner_states["race-boot"] = "qemu_exit:0"
+            transport.logs["race-boot"] = b"CELLS_JOB_EXIT=0\n"
+            daemon.tick()
+            self.assertTrue(collect_entered.wait(timeout=2.0))
+            transport.collect_race = True
+
+            def _wait_collect_then_unblock():
+                collect_release.wait(timeout=5.0)
+                # Wait until job reaches succeeded (and simulate cleanup removing runner.state)
+                import time
+                deadline = time.monotonic() + 5.0
+                while daemon.db.get_job("race-boot")["state"] != "succeeded" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                transport.runner_states.pop("race-boot", None)
+                collect_probe_done.set()
+
+            t2 = threading.Thread(target=_wait_collect_then_unblock, daemon=True)
+            t2.start()
+            daemon.tick()
+            t2.join(timeout=5.0)
+            daemon.wait_inflight()
+            # MUST remain succeeded with 0 preemptions (NOT overwritten to queued/preempted!)
+            final = daemon.db.get_job("race-boot")
+            self.assertEqual(final["state"], "succeeded")
+            self.assertEqual(final["preemptions"], 0)
+
     def test_cli_ssh_cmd_uses_controlmaster_and_client_config(self):
         import os
         from unittest import mock

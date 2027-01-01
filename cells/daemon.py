@@ -54,6 +54,7 @@ class CellsDaemon:
         self._last_sample_ts: dict[str, float] = {}
         self._cooldown_until: dict[str, float] = {}
         self._assigned_vcpus: dict[str, int] = {}
+        self._launched_at: dict[str, float] = {}
         self._unreachable_backoff: dict[str, float] = {}
         self._unreachable_next: dict[str, float] = {}
         self._inflight_stage: set[str] = set()
@@ -118,6 +119,9 @@ class CellsDaemon:
         for stale in list(self._assigned_vcpus):
             if stale not in active_ids:
                 self._assigned_vcpus.pop(stale, None)
+        for stale in list(self._launched_at):
+            if stale not in active_ids:
+                self._launched_at.pop(stale, None)
         for row in active_rows:
             # Collecting jobs have already exited on the worker and freed their CPU/RAM slot.
             if row.get("state") == "collecting":
@@ -227,10 +231,11 @@ class CellsDaemon:
             if not active:
                 return
             hosts_needed = sorted({j["host"] for j in active if j.get("host")})
+        probe_started_at = time.monotonic()
         probes = self._probe_hosts(hosts_needed, force=True)
         with self._op_lock:
             for job in active:
-                self._supervise_one(job, probes)
+                self._supervise_one(job, probes, probe_started_at=probe_started_at)
 
     def cancel_active_job(self, job_id: str) -> None:
         host: HostConfig | None = None
@@ -270,13 +275,28 @@ class CellsDaemon:
                 pass
         self.wake()
 
-    def _supervise_one(self, job: dict[str, Any], probes: dict[str, dict[str, Any]]) -> None:
+    def _supervise_one(
+        self,
+        job: dict[str, Any],
+        probes: dict[str, dict[str, Any]],
+        *,
+        probe_started_at: float | None = None,
+    ) -> None:
         """Called with self._op_lock held. Must not perform blocking SSH/rsync I/O."""
         jid = job["id"]
         if jid in self._inflight_stage or jid in self._inflight_collect:
             return
-        hname = job.get("host")
-        manifest = JobManifest.from_dict(job["manifest"])
+        # Re-read authoritative DB state so a job that finished/canceled/requeued
+        # while _probe_hosts was running is never re-supervised or overwritten.
+        fresh = self.db.get_job(jid)
+        if not fresh or fresh["state"] not in ("staging", "running", "collecting"):
+            return
+        # Never judge a job against a probe snapshot that started before the job
+        # finished staging and started its remote systemd unit.
+        if probe_started_at is not None and self._launched_at.get(jid, 0.0) >= probe_started_at:
+            return
+        hname = fresh.get("host")
+        manifest = JobManifest.from_dict(fresh["manifest"])
         if not hname or hname not in self.host_by_name:
             handle_preemption(self.db, jid, manifest, "preempted:unknown_host")
             return
@@ -292,14 +312,14 @@ class CellsDaemon:
         active_state = (uinfo or {}).get("active_state")
 
         if active_state in ("active", "activating", "reloading"):
-            if job["state"] != "running":
+            if fresh["state"] != "running":
                 self.db.update_job_state(jid, "running", host=hname)
             return
 
         # Unit finished or vanished -> transition to collecting & finalize outside _op_lock
         self.db.update_job_state(jid, "collecting", host=host.name)
         self._inflight_collect.add(jid)
-        self._submit_bg(self._do_finalize_job, job, manifest, host, uinfo)
+        self._submit_bg(self._do_finalize_job, fresh, manifest, host, uinfo)
 
     def _do_finalize_job(
         self,
@@ -317,7 +337,7 @@ class CellsDaemon:
             except Exception:
                 with self._op_lock:
                     cur = self.db.get_job(jid)
-                    if cur and cur["state"] != "canceled":
+                    if cur and cur["state"] == "collecting":
                         self._cooldown_until[host.name] = time.monotonic() + 30.0
                         handle_preemption(self.db, jid, manifest, "preempted:host_lost")
                 return
@@ -326,7 +346,7 @@ class CellsDaemon:
                 self._safe_cleanup(host, jid)
                 with self._op_lock:
                     cur = self.db.get_job(jid)
-                    if cur and cur["state"] != "canceled":
+                    if cur and cur["state"] == "collecting":
                         self._cooldown_until[host.name] = time.monotonic() + 30.0
                         handle_preemption(self.db, jid, manifest, rstate)
                 return
@@ -335,7 +355,7 @@ class CellsDaemon:
                 self._safe_cleanup(host, jid)
                 with self._op_lock:
                     cur = self.db.get_job(jid)
-                    if cur and cur["state"] != "canceled":
+                    if cur and cur["state"] == "collecting":
                         self.db.update_job_state(jid, "timed_out", reason=rstate)
                         self.db.cascade_fail_dependents(jid)
                 return
@@ -344,7 +364,7 @@ class CellsDaemon:
                 self._safe_cleanup(host, jid)
                 with self._op_lock:
                     cur = self.db.get_job(jid)
-                    if cur and cur["state"] != "canceled":
+                    if cur and cur["state"] == "collecting":
                         self._cooldown_until[host.name] = time.monotonic() + 30.0
                         handle_preemption(self.db, jid, manifest, "preempted:unit_vanished")
                 return
@@ -371,14 +391,14 @@ class CellsDaemon:
                     self._safe_cleanup(host, jid)
                     with self._op_lock:
                         cur = self.db.get_job(jid)
-                        if cur and cur["state"] != "canceled":
+                        if cur and cur["state"] == "collecting":
                             self.db.update_job_state(jid, "failed", exit_code=0, reason=f"collect_error:{e}")
                             self.db.cascade_fail_dependents(jid)
                     return
                 self._safe_cleanup(host, jid)
                 with self._op_lock:
                     cur = self.db.get_job(jid)
-                    if cur and cur["state"] != "canceled":
+                    if cur and cur["state"] == "collecting":
                         self.db.update_job_state(jid, "succeeded", exit_code=0, reason="ok")
                 return
 
@@ -391,7 +411,7 @@ class CellsDaemon:
                 reason = "missing_exit_sentinel"
             with self._op_lock:
                 cur = self.db.get_job(jid)
-                if cur and cur["state"] != "canceled":
+                if cur and cur["state"] == "collecting":
                     self.db.update_job_state(jid, "failed", exit_code=exit_code, reason=reason)
                     self.db.cascade_fail_dependents(jid)
         finally:
@@ -452,6 +472,7 @@ class CellsDaemon:
                 self._cooldown_until[host.name] = time.monotonic() + 30.0
                 handle_preemption(self.db, jid, manifest, f"preempted:launch_error:{launch_err}")
             else:
+                self._launched_at[jid] = time.monotonic()
                 self.db.update_job_state(jid, "running", host=host.name, image_sha256=image_sha)
 
         if need_abort_remote:
@@ -606,6 +627,7 @@ class CellsDaemon:
         """One non-blocking scheduling + supervision cycle. Probing occurs ONLY when active or runnable jobs exist."""
         with self._op_lock:
             active = self.db.active_jobs()
+            skip_supervise = set(self._inflight_stage) | set(self._inflight_collect)
             queued = self.db.queued_jobs()
             runnable = [j for j in queued if self.db.predecessors_satisfied(j["id"])]
             if not active and not runnable:
@@ -615,7 +637,10 @@ class CellsDaemon:
             else:
                 target_hosts = sorted({j["host"] for j in active if j.get("host")})
 
-        # Probe due hosts outside _op_lock (in parallel)
+        # Probe due hosts outside _op_lock (in parallel). Record probe_started_at BEFORE
+        # probing so any job whose background launch finishes mid-probe is never judged
+        # against a stale probe snapshot.
+        probe_started_at = time.monotonic()
         probes = self._probe_hosts(target_hosts)
 
         # Sync logs for still-running units outside _op_lock (in parallel)
@@ -625,7 +650,9 @@ class CellsDaemon:
         need_full_probe = False
         with self._op_lock:
             for job in active:
-                self._supervise_one(job, probes)
+                if job["id"] in skip_supervise:
+                    continue
+                self._supervise_one(job, probes, probe_started_at=probe_started_at)
             runnable = [j for j in self.db.queued_jobs() if self.db.predecessors_satisfied(j["id"])]
             if runnable and len(probes) < len(self.hosts):
                 need_full_probe = True

@@ -43,8 +43,17 @@ def _socket_path() -> Path:
     return Path(str(DEFAULT_SOCKET))
 
 
+_WAS_LOCAL = False
+
+
 def _is_local() -> bool:
-    return _socket_path().exists()
+    global _WAS_LOCAL
+    if _socket_path().exists():
+        _WAS_LOCAL = True
+        return True
+    if _WAS_LOCAL or "CELLS_SOCKET" in os.environ:
+        return True
+    return False
 
 
 def _ssh_host() -> str:
@@ -109,19 +118,34 @@ def _request(method: str, path: str, body: dict[str, Any] | None = None) -> tupl
             raise SystemExit(r.stderr.strip() or r.stdout.strip() or f"ssh failed ({r.returncode})")
         out = json.loads(r.stdout)
         return int(out["status"]), out["body"]
-    conn = _unix_conn()
-    try:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
-        conn.request(method, path, body=data, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read()
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    deadline = time.monotonic() + 20.0
+    delay = 0.25
+    while True:
         try:
-            return resp.status, json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            return resp.status, {"raw": raw.decode("utf-8", errors="replace")}
-    finally:
-        conn.close()
+            conn = _unix_conn()
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 2.0)
+            continue
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                return resp.status, {"raw": raw.decode("utf-8", errors="replace")}
+        except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected, TimeoutError):
+            if method != "GET" or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 2.0)
+        finally:
+            conn.close()
 
 
 def _upload_blob_local(sha: str, src_path: Path) -> None:

@@ -288,6 +288,44 @@ elif "NetworkManager" in args:
             self.assertIn("echo hi", got_run)
             self.assertEqual(got_art, b"PAYLOAD123")
 
+    def test_dbus_network_matches_secondary_vpn_active_connection(self):
+        from unittest import mock
+
+        responses = {
+            ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager", "State", "PrimaryConnection", "ActiveConnections"): [
+                "u 70",
+                'o "/org/freedesktop/NetworkManager/ActiveConnection/2"',
+                'ao 2 "/org/freedesktop/NetworkManager/ActiveConnection/2" "/org/freedesktop/NetworkManager/ActiveConnection/5"',
+            ],
+            ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager/ActiveConnection/2", "org.freedesktop.NetworkManager.Connection.Active", "Id", "Uuid", "Ip4Config"): [
+                's "HomeWiFi"',
+                's "uuid-wifi"',
+                'o "/org/freedesktop/NetworkManager/IP4Config/2"',
+            ],
+            ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager/IP4Config/2", "org.freedesktop.NetworkManager.IP4Config", "Gateway", "AddressData"): [
+                's "192.0.2.1"',
+                'aa{sv} 1 2 "address" s "192.0.2.40" "prefix" u 24',
+            ],
+            ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager/ActiveConnection/5", "org.freedesktop.NetworkManager.Connection.Active", "Id", "Uuid", "Ip4Config"): [
+                's "wg0"',
+                's "uuid-wg0"',
+                'o "/org/freedesktop/NetworkManager/IP4Config/5"',
+            ],
+            ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager/IP4Config/5", "org.freedesktop.NetworkManager.IP4Config", "Gateway", "AddressData"): [
+                's ""',
+                'aa{sv} 1 2 "address" s "198.51.100.3" "prefix" u 32',
+            ],
+        }
+        with mock.patch.object(rr, "_busctl_get", side_effect=lambda *a: responses.get(a)):
+            info = rr.dbus_network_info()
+            self.assertEqual(info["gateway"], "192.0.2.1")
+            self.assertIn("192.0.2.40", info["ipv4"])
+            self.assertIn("198.51.100.3", info["ipv4"])
+            self.assertIn("wg0", info["connection_ids"])
+            self.assertTrue(rr.dbus_network_ok({"allowed_subnets": ["198.51.100.0/24"]}, info))
+            self.assertTrue(rr.dbus_network_ok({"allowed_connections": ["wg0"]}, info))
+            self.assertFalse(rr.dbus_network_ok({"allowed_subnets": ["203.0.113.0/24"]}, info))
+
 
 if __name__ == "__main__":
     unittest.main()

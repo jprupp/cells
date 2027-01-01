@@ -413,6 +413,42 @@ avoid_production_ok = false
                 with self.assertRaises(SystemExit):
                     _ssh_cmd("cells", "--local-json")
 
+    def test_cli_local_get_retries_transient_daemon_restart(self):
+        import os
+        from unittest import mock
+        from cells import cli
+
+        attempts = {"n": 0}
+
+        class FakeResp:
+            status = 200
+
+            def read(self):
+                return b'{"state":"running"}'
+
+        class FakeConn:
+            def request(self, *_a, **_kw):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise ConnectionResetError(104, "Connection reset by peer")
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as d:
+            sock = Path(d) / "cells.sock"
+            sock.write_text("")
+            with mock.patch.dict(os.environ, {"CELLS_SOCKET": str(sock)}, clear=False):
+                with mock.patch.object(cli, "_unix_conn", side_effect=[FileNotFoundError(), FakeConn(), FakeConn(), FakeConn()]):
+                    with mock.patch.object(cli.time, "sleep"):
+                        status, body = cli._request("GET", "/v1/jobs/demo")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(body, {"state": "running"})
+                        self.assertEqual(attempts["n"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

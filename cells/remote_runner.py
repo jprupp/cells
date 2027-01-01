@@ -277,7 +277,10 @@ def dbus_network_info() -> dict[str, Any]:
         "nm_state": None,
         "connection_id": None,
         "connection_uuid": None,
+        "connection_ids": [],
+        "connection_uuids": [],
         "gateway": None,
+        "gateways": [],
         "ipv4": [],
     }
     lines = _busctl_get(
@@ -286,47 +289,79 @@ def dbus_network_info() -> dict[str, Any]:
         "org.freedesktop.NetworkManager",
         "State",
         "PrimaryConnection",
+        "ActiveConnections",
     )
+    if not lines or len(lines) < 2:
+        lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "State",
+            "PrimaryConnection",
+        )
     if not lines or len(lines) < 2:
         return info
     try:
         info["nm_state"] = int(lines[0].split()[-1])
     except ValueError:
         return info
-    ac_path = lines[1].split()[-1].strip('"')
-    if not ac_path or ac_path == "/":
+    primary_ac = lines[1].split()[-1].strip('"')
+    ac_paths: list[str] = []
+    if primary_ac and primary_ac != "/":
+        ac_paths.append(primary_ac)
+    if len(lines) >= 3:
+        for p in re.findall(r'"(/org/freedesktop/NetworkManager/ActiveConnection/[^"]+)"', lines[2]):
+            if p not in ac_paths:
+                ac_paths.append(p)
+    if not ac_paths:
         return info
-    ac_lines = _busctl_get(
-        "org.freedesktop.NetworkManager",
-        ac_path,
-        "org.freedesktop.NetworkManager.Connection.Active",
-        "Id",
-        "Uuid",
-        "Ip4Config",
-    )
-    if not ac_lines or len(ac_lines) < 3:
-        return info
-    m_id = re.match(r'^s\s+"(.*)"$', ac_lines[0])
-    m_uuid = re.match(r'^s\s+"(.*)"$', ac_lines[1])
-    info["connection_id"] = m_id.group(1) if m_id else None
-    info["connection_uuid"] = m_uuid.group(1) if m_uuid else None
-    ip4_path = ac_lines[2].split()[-1].strip('"')
-    if not ip4_path or ip4_path == "/":
-        return info
-    ip_lines = _busctl_get(
-        "org.freedesktop.NetworkManager",
-        ip4_path,
-        "org.freedesktop.NetworkManager.IP4Config",
-        "Gateway",
-        "AddressData",
-    )
-    if not ip_lines:
-        return info
-    m_gw = re.match(r'^s\s+"(.*)"$', ip_lines[0])
-    if m_gw and m_gw.group(1):
-        info["gateway"] = m_gw.group(1)
-    if len(ip_lines) >= 2:
-        info["ipv4"] = re.findall(r'"address"\s+s\s+"([0-9.]+)"', ip_lines[1])
+    for ac_path in ac_paths:
+        ac_lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            ac_path,
+            "org.freedesktop.NetworkManager.Connection.Active",
+            "Id",
+            "Uuid",
+            "Ip4Config",
+        )
+        if not ac_lines or len(ac_lines) < 3:
+            continue
+        m_id = re.match(r'^s\s+"(.*)"$', ac_lines[0])
+        m_uuid = re.match(r'^s\s+"(.*)"$', ac_lines[1])
+        cid = m_id.group(1) if m_id else None
+        cuuid = m_uuid.group(1) if m_uuid else None
+        if cid and cid not in info["connection_ids"]:
+            info["connection_ids"].append(cid)
+        if cuuid and cuuid not in info["connection_uuids"]:
+            info["connection_uuids"].append(cuuid)
+        if ac_path == primary_ac:
+            info["connection_id"] = cid
+            info["connection_uuid"] = cuuid
+        ip4_path = ac_lines[2].split()[-1].strip('"')
+        if not ip4_path or ip4_path == "/":
+            continue
+        ip_lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            ip4_path,
+            "org.freedesktop.NetworkManager.IP4Config",
+            "Gateway",
+            "AddressData",
+        )
+        if not ip_lines:
+            continue
+        m_gw = re.match(r'^s\s+"(.*)"$', ip_lines[0])
+        if m_gw and m_gw.group(1):
+            gw = m_gw.group(1)
+            if gw not in info["gateways"]:
+                info["gateways"].append(gw)
+            if ac_path == primary_ac and info["gateway"] is None:
+                info["gateway"] = gw
+        if len(ip_lines) >= 2:
+            for addr in re.findall(r'"address"\s+s\s+"([0-9.]+)"', ip_lines[1]):
+                if not addr.startswith("127.") and addr not in info["ipv4"]:
+                    info["ipv4"].append(addr)
+    if info["gateway"] is None and info["gateways"]:
+        info["gateway"] = info["gateways"][0]
     return info
 
 
@@ -340,11 +375,18 @@ def dbus_network_ok(cfg: dict[str, Any], info: dict[str, Any] | None = None) -> 
     state = info.get("nm_state")
     if state is None or state < 60:
         return False
-    if gateways and info.get("gateway") not in gateways:
+    all_gws = list(info.get("gateways") or [])
+    if info.get("gateway") and info["gateway"] not in all_gws:
+        all_gws.append(info["gateway"])
+    if gateways and not any(g in gateways for g in all_gws):
         return False
-    if conns:
-        if info.get("connection_id") not in conns and info.get("connection_uuid") not in conns:
-            return False
+    all_conns = set(info.get("connection_ids") or []) | set(info.get("connection_uuids") or [])
+    if info.get("connection_id"):
+        all_conns.add(info["connection_id"])
+    if info.get("connection_uuid"):
+        all_conns.add(info["connection_uuid"])
+    if conns and not any(c in conns for c in all_conns):
+        return False
     if subnets:
         nets = [ipaddress.ip_network(s, strict=False) for s in subnets]
         addrs = info.get("ipv4") or []
@@ -428,7 +470,16 @@ def network_ok(cfg: dict) -> bool:
         "org.freedesktop.NetworkManager",
         "State",
         "PrimaryConnection",
+        "ActiveConnections",
     )
+    if not lines or len(lines) < 2:
+        lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "State",
+            "PrimaryConnection",
+        )
     if not lines or len(lines) < 2:
         return False
     try:
@@ -437,45 +488,62 @@ def network_ok(cfg: dict) -> bool:
         return False
     if state < 60:
         return False
-    ac_path = lines[1].split()[-1].strip('"')
-    if not ac_path or ac_path == "/":
+    primary_ac = lines[1].split()[-1].strip('"')
+    ac_paths: list[str] = []
+    if primary_ac and primary_ac != "/":
+        ac_paths.append(primary_ac)
+    if len(lines) >= 3:
+        for p in re.findall(r'"(/org/freedesktop/NetworkManager/ActiveConnection/[^"]+)"', lines[2]):
+            if p not in ac_paths:
+                ac_paths.append(p)
+    if not ac_paths:
         return False
-    ac_lines = _busctl_get(
-        "org.freedesktop.NetworkManager",
-        ac_path,
-        "org.freedesktop.NetworkManager.Connection.Active",
-        "Id",
-        "Uuid",
-        "Ip4Config",
-    )
-    if not ac_lines or len(ac_lines) < 3:
+    all_conns: set[str] = set()
+    all_gws: set[str] = set()
+    all_addrs: list[str] = []
+    for ac_path in ac_paths:
+        ac_lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            ac_path,
+            "org.freedesktop.NetworkManager.Connection.Active",
+            "Id",
+            "Uuid",
+            "Ip4Config",
+        )
+        if not ac_lines or len(ac_lines) < 3:
+            continue
+        m_id = re.match(r'^s\s+"(.*)"$', ac_lines[0])
+        m_uuid = re.match(r'^s\s+"(.*)"$', ac_lines[1])
+        if m_id and m_id.group(1):
+            all_conns.add(m_id.group(1))
+        if m_uuid and m_uuid.group(1):
+            all_conns.add(m_uuid.group(1))
+        ip4_path = ac_lines[2].split()[-1].strip('"')
+        if not ip4_path or ip4_path == "/":
+            continue
+        ip_lines = _busctl_get(
+            "org.freedesktop.NetworkManager",
+            ip4_path,
+            "org.freedesktop.NetworkManager.IP4Config",
+            "Gateway",
+            "AddressData",
+        )
+        if not ip_lines:
+            continue
+        m_gw = re.match(r'^s\s+"(.*)"$', ip_lines[0])
+        if m_gw and m_gw.group(1):
+            all_gws.add(m_gw.group(1))
+        if len(ip_lines) >= 2:
+            for a in re.findall(r'"address"\s+s\s+"([0-9.]+)"', ip_lines[1]):
+                if not a.startswith("127.") and a not in all_addrs:
+                    all_addrs.append(a)
+    if gateways and not any(g in gateways for g in all_gws):
         return False
-    m_id = re.match(r'^s\s+"(.*)"$', ac_lines[0])
-    m_uuid = re.match(r'^s\s+"(.*)"$', ac_lines[1])
-    conn_id = m_id.group(1) if m_id else None
-    conn_uuid = m_uuid.group(1) if m_uuid else None
-    if conns and conn_id not in conns and conn_uuid not in conns:
-        return False
-    ip4_path = ac_lines[2].split()[-1].strip('"')
-    if not ip4_path or ip4_path == "/":
-        return False
-    ip_lines = _busctl_get(
-        "org.freedesktop.NetworkManager",
-        ip4_path,
-        "org.freedesktop.NetworkManager.IP4Config",
-        "Gateway",
-        "AddressData",
-    )
-    if not ip_lines:
-        return False
-    m_gw = re.match(r'^s\s+"(.*)"$', ip_lines[0])
-    gw = m_gw.group(1) if m_gw else None
-    if gateways and gw not in gateways:
+    if conns and not any(c in conns for c in all_conns):
         return False
     if subnets:
-        addrs = re.findall(r'"address"\s+s\s+"([0-9.]+)"', ip_lines[1] if len(ip_lines) >= 2 else "")
         nets = [ipaddress.ip_network(s, strict=False) for s in subnets]
-        if not any(ipaddress.ip_address(a) in n for a in addrs for n in nets):
+        if not any(ipaddress.ip_address(a) in n for a in all_addrs for n in nets):
             return False
     return True
 

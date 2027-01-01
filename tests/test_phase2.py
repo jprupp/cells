@@ -52,6 +52,7 @@ class Phase2(unittest.TestCase):
         self.assertIn("CPUWeight=30", cmd)
         self.assertIn("OOMScoreAdjust=900", cmd)
         self.assertIn("OOMPolicy=kill", cmd)
+        self.assertIn("ManagedOOMMemoryPressure=kill", cmd)
         self.assertIn("KillMode=control-group", cmd)
         self.assertIn("CollectMode=inactive-or-failed", cmd)
         self.assertNotIn("ConditionACPower", cmd)
@@ -325,6 +326,56 @@ elif "NetworkManager" in args:
             self.assertTrue(rr.dbus_network_ok({"allowed_subnets": ["198.51.100.0/24"]}, info))
             self.assertTrue(rr.dbus_network_ok({"allowed_connections": ["wg0"]}, info))
             self.assertFalse(rr.dbus_network_ok({"allowed_subnets": ["203.0.113.0/24"]}, info))
+
+    def test_runner_prestart_and_midrun_low_memory_preemption(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            meminfo = tmp / "meminfo"
+
+            # 1) Pre-start low memory refuses before starting child
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    1048576 kB\n", encoding="utf-8")
+            run1 = tmp / "mem1"
+            runner, cfg = rr.write_runner_tree(
+                run1,
+                {
+                    "job_id": "mem-pre",
+                    "stop_on_battery": False,
+                    "preempt_below_mem_mb": 3072,
+                    "meminfo_path": str(meminfo),
+                    "mem_poll_sec": 0.05,
+                    "timeout_sec": 30,
+                    "boot_timeout_sec": 30,
+                },
+                qemu_cmd=[sys.executable, "-c", "import time; time.sleep(10)"],
+            )
+            r1 = subprocess.run([sys.executable, str(runner), str(cfg)], timeout=5)
+            self.assertEqual(r1.returncode, 75)
+            self.assertEqual((run1 / "runner.state").read_text().strip(), "preempted:low_memory")
+
+            # 2) Mid-run drop below threshold kills running child cleanly with preempted:low_memory
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    8388608 kB\n", encoding="utf-8")
+            run2 = tmp / "mem2"
+            runner, cfg = rr.write_runner_tree(
+                run2,
+                {
+                    "job_id": "mem-mid",
+                    "stop_on_battery": False,
+                    "preempt_below_mem_mb": 3072,
+                    "meminfo_path": str(meminfo),
+                    "mem_poll_sec": 0.05,
+                    "timeout_sec": 30,
+                    "boot_timeout_sec": 30,
+                },
+                qemu_cmd=[sys.executable, "-c", "import time; open('job.log','w').write('booted\\n'); time.sleep(30)"],
+            )
+            t0 = time.monotonic()
+            p2 = subprocess.Popen([sys.executable, str(runner), str(cfg)])
+            time.sleep(0.25)
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    2097152 kB\n", encoding="utf-8")
+            rc2 = p2.wait(timeout=5)
+            self.assertEqual(rc2, 75)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual((run2 / "runner.state").read_text().strip(), "preempted:low_memory")
 
 
 if __name__ == "__main__":

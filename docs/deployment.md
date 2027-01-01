@@ -40,6 +40,7 @@ Start from [`examples/hosts.toml`](../examples/hosts.toml). Each `[[hosts]]` tab
 | `cgroup_cpu_weight` | no | Systemd `CPUWeight` (default `30`) |
 | `cgroup_swap_max_mb` | no | Systemd `MemorySwapMax` in MiB (default `1024`) |
 | `oom_score_adj` | no | Systemd `OOMScoreAdjust` (default `900`) |
+| `preempt_below_mem_mb` | no | Dynamic low-memory yield threshold in MiB (default `0` = off). When host `MemAvailable` drops below this floor mid-run, `runner.py` cleanly preempts and requeues the job (`preempted:low_memory`) before desktop/swap thrashing occurs. |
 
 ## 3. Install the Hub
 

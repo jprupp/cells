@@ -524,6 +524,7 @@ class WorkerTransport:
                 "allowed_gateways": host.allowed_gateways,
                 "allowed_subnets": host.allowed_subnets,
                 "allowed_connections": host.allowed_connections,
+                "preempt_below_mem_mb": host.preempt_below_mem_mb,
             }
             cpu_quota_pct: int | None = eff_vcpus * 100
         else:
@@ -551,6 +552,7 @@ class WorkerTransport:
                 "allowed_gateways": host.allowed_gateways,
                 "allowed_subnets": host.allowed_subnets,
                 "allowed_connections": host.allowed_connections,
+                "preempt_below_mem_mb": host.preempt_below_mem_mb,
             }
             cpu_quota_pct = None
 

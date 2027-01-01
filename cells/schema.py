@@ -448,6 +448,7 @@ class HostConfig:
     cgroup_cpu_weight: int
     cgroup_swap_max_mb: int
     oom_score_adj: int
+    preempt_below_mem_mb: int = 0
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -471,6 +472,7 @@ class HostConfig:
             "cgroup_cpu_weight": self.cgroup_cpu_weight,
             "cgroup_swap_max_mb": self.cgroup_swap_max_mb,
             "oom_score_adj": self.oom_score_adj,
+            "preempt_below_mem_mb": self.preempt_below_mem_mb,
         }
 
 
@@ -511,6 +513,7 @@ def load_hosts(path: Path) -> list[HostConfig]:
                 cgroup_cpu_weight=int(h.get("cgroup_cpu_weight", 30)),
                 cgroup_swap_max_mb=int(h.get("cgroup_swap_max_mb", 1024)),
                 oom_score_adj=int(h.get("oom_score_adj", 900)),
+                preempt_below_mem_mb=int(h.get("preempt_below_mem_mb", 0)),
             )
         )
     return hosts

@@ -21,6 +21,7 @@ allowed_subnets = ["192.0.2.0/24"]
 cgroup_cpu_weight = 30
 cgroup_swap_max_mb = 1024
 oom_score_adj = 900
+preempt_below_mem_mb = 2048
 
 [[hosts]]
 name = "desktop"
@@ -40,6 +41,7 @@ stop_on_battery = false
 cgroup_cpu_weight = 30
 cgroup_swap_max_mb = 1024
 oom_score_adj = 900
+preempt_below_mem_mb = 3072
 
 [[hosts]]
 name = "hub"
@@ -58,3 +60,4 @@ stop_on_battery = false
 cgroup_cpu_weight = 20
 cgroup_swap_max_mb = 1024
 oom_score_adj = 900
+preempt_below_mem_mb = 4096

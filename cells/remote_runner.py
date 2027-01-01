@@ -229,6 +229,7 @@ def systemd_run_argv(
         f"CPUWeight={cpu_weight}",
         f"OOMScoreAdjust={oom_score_adj}",
         "OOMPolicy=kill",
+        "ManagedOOMMemoryPressure=kill",
         "KillMode=control-group",
         "CollectMode=inactive-or-failed",
     ]
@@ -456,6 +457,19 @@ def on_battery() -> bool:
         return False
     tokens = lines[0].split()
     return bool(tokens) and tokens[-1].lower() == "true"
+
+
+def mem_available_mb(meminfo_path: str = "/proc/meminfo") -> float | None:
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / 1024.0
+    except OSError:
+        return None
+    return None
 
 
 def network_ok(cfg: dict) -> bool:
@@ -789,10 +803,40 @@ def _run_with_watchers(
         except OSError:
             pass
 
+    def watch_memory() -> None:
+        thresh = float(cfg.get("preempt_below_mem_mb") or 0)
+        if thresh <= 0:
+            return
+        meminfo_path = str(cfg.get("meminfo_path") or "/proc/meminfo")
+        poll_sec = float(cfg.get("mem_poll_sec") or 1.0)
+        # Small per-job stagger so on multi-job hosts one VM yields first before all yield.
+        jid = str(cfg.get("job_id") or "")
+        stagger = (sum(ord(c) for c in jid) % 3) * (poll_sec * 0.5) if poll_sec >= 0.5 else 0.0
+        below_count = 0
+        while not stop_event.is_set():
+            avail = mem_available_mb(meminfo_path)
+            if avail is not None and avail < thresh:
+                below_count += 1
+                if avail < (thresh * 0.5) or below_count >= 2:
+                    if stagger > 0 and avail >= (thresh * 0.5):
+                        if stop_event.wait(stagger):
+                            break
+                        avail2 = mem_available_mb(meminfo_path)
+                        if avail2 is not None and avail2 >= thresh:
+                            below_count = 0
+                            continue
+                    trigger_stop("preempted:low_memory")
+                    break
+            else:
+                below_count = 0
+            stop_event.wait(poll_sec)
+
     if cfg.get("stop_on_battery"):
         threading.Thread(target=watch_upower, daemon=True).start()
     if cfg.get("allowed_gateways") or cfg.get("allowed_subnets") or cfg.get("allowed_connections"):
         threading.Thread(target=watch_nm, daemon=True).start()
+    if float(cfg.get("preempt_below_mem_mb") or 0) > 0:
+        threading.Thread(target=watch_memory, daemon=True).start()
 
     start_ts = time.monotonic()
     timeout_sec = float(cfg.get("timeout_sec", 3600))
@@ -938,13 +982,19 @@ def main() -> int:
         run_dir = cfg_path.parent
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    # Pre-start D-Bus policy gate (identical for VM and container runtimes)
+    # Pre-start D-Bus & host memory policy gates (identical for VM and container runtimes)
     if cfg.get("stop_on_battery") and on_battery():
         write_state(run_dir, "preempted:battery")
         return PREEMPT_EXIT
     if not network_ok(cfg):
         write_state(run_dir, "preempted:off_lan")
         return PREEMPT_EXIT
+    preempt_mem = float(cfg.get("preempt_below_mem_mb") or 0)
+    if preempt_mem > 0:
+        avail_mb = mem_available_mb(str(cfg.get("meminfo_path") or "/proc/meminfo"))
+        if avail_mb is not None and avail_mb < preempt_mem:
+            write_state(run_dir, "preempted:low_memory")
+            return PREEMPT_EXIT
 
     if cfg.get("runtime") == "container":
         return _run_container(cfg, run_dir)

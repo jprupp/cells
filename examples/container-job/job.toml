@@ -1,0 +1,28 @@
+# Minimal rootless Podman container job bundle example.
+
+[job]
+project = "example"
+priority = 50
+timeout_sec = 1800
+
+[resources]
+vcpus = 4
+min_vcpus = 2
+memory_mb = 4096
+disk_gb = 8
+
+[requirements]
+runtime = "container"
+need = ["podman"]
+avoid_production = "prefer"
+
+[image]
+from = "oci:docker.io/library/debian:13"
+
+[container]
+command = ["/bin/sh", "-c", "uname -a && echo ok > /job/artifacts/result.txt"]
+workdir = "/work"
+network = "none"
+
+[outputs]
+enabled = true

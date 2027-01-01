@@ -1,0 +1,4 @@
+# Optional client configuration: place at ~/.config/cells/client.toml
+# Used when /run/cells/cells.sock does not exist locally.
+ssh_host = "cells-hub"
+# socket = "/run/cells/cells.sock"

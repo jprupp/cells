@@ -1,0 +1,32 @@
+# Minimal VM job bundle example.
+# Requires a cached base image imported via:
+#   cells cache import ubuntu/26.04 /path/to/ubuntu-26.04-server-cloudimg-amd64.img
+# Place cloud-init user-data in inputs/user-data.yaml (emitting CELLS_JOB_EXIT=0 on
+# /dev/virtio-ports/job.log and powering off).
+
+[job]
+project = "example"
+priority = 50
+timeout_sec = 1800
+
+[resources]
+vcpus = 4
+min_vcpus = 2
+memory_mb = 4096
+disk_gb = 16
+
+[requirements]
+runtime = "vm"
+need = ["kvm"]
+avoid_production = "prefer"
+
+[image]
+from = "cache:ubuntu/26.04"
+
+[vm]
+user_data = "inputs/user-data.yaml"
+network = "none"
+firmware = "bios"
+
+[outputs]
+enabled = true

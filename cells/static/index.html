@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Cells · Fleet Monitor</title>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>Cells</h1>
+        <p id="hub-subtitle" class="subtitle">Cross-machine VM &amp; container fleet</p>
+      </div>
+    </div>
+    <div class="controls">
+      <span id="live-pill" class="pill pill-ok">● Live</span>
+      <span id="updated-at" class="muted mono updated-at">--:--:--</span>
+      <button id="toggle-live" class="btn" type="button">Pause</button>
+      <button id="refresh-now" class="btn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="kpis" id="kpi-strip" aria-label="Fleet summary"></section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>Workers</h2>
+        <span class="muted sec-sub">Live gauges &amp; 24 h telemetry</span>
+      </div>
+      <div class="workers-grid" id="workers-grid"></div>
+    </section>
+
+    <section class="section">
+      <div class="sec-head">
+        <h2>Timeline</h2>
+        <span class="muted sec-sub">Non-overlapping runs per host</span>
+      </div>
+      <div class="card timeline-card" id="timeline-box"></div>
+    </section>
+
+    <section class="section" id="cells-section">
+      <div class="sec-head jobs-head">
+        <h2>Cells</h2>
+        <div class="filters">
+          <div class="filter-pills" id="state-filters">
+            <button class="fbtn active" data-state="">All</button>
+            <button class="fbtn" data-state="running">Run</button>
+            <button class="fbtn" data-state="queued">Queue</button>
+            <button class="fbtn" data-state="succeeded">OK</button>
+            <button class="fbtn" data-state="failed">Fail</button>
+            <button class="fbtn" data-state="canceled">Stop</button>
+          </div>
+          <input id="search-input" class="search" type="search" placeholder="Filter ID, project, host…">
+        </div>
+      </div>
+
+      <div class="cells-list" id="jobs-list" role="list"></div>
+    </section>
+
+    <section class="section" id="cache-section">
+      <div class="sec-head">
+        <h2>Image Cache</h2>
+        <span id="cache-summary" class="muted sec-sub">0 layers</span>
+      </div>
+      <div class="cache-list" id="cache-list" role="list"></div>
+    </section>
+  </main>
+
+  <aside id="inspector" class="inspector hidden" aria-label="Cell details">
+    <div class="insp-head">
+      <div class="insp-title-wrap">
+        <h3 id="insp-title" class="mono">cell</h3>
+        <div id="insp-sub" class="muted insp-sub"></div>
+      </div>
+      <button id="insp-close" class="btn insp-close" type="button">Close</button>
+    </div>
+    <div id="insp-meta" class="insp-meta"></div>
+    <div class="log-bar">
+      <div class="log-tabs">
+        <button class="fbtn active" data-stream="job">job.log</button>
+        <button class="fbtn" data-stream="console">console</button>
+        <button class="fbtn" data-stream="stderr">stderr</button>
+      </div>
+      <label class="autoscroll"><input id="log-autoscroll" type="checkbox" checked> Follow</label>
+    </div>
+    <pre id="insp-log" class="log-view"></pre>
+  </aside>
+
+  <script src="./app.js"></script>
+</body>
+</html>

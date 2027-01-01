@@ -1,0 +1,22 @@
+[Unit]
+Description=cells cross-machine VM and container job runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cells
+Group=cells
+SupplementaryGroups=kvm
+Environment=PYTHONPATH=/opt/cells
+WorkingDirectory=/opt/cells
+ExecStart=/usr/bin/python3 -m cells.daemon --root /srv/cells --hosts /opt/cells/config/cells-hosts.toml
+ExecStartPost=+/bin/bash -c 'for _ in $(seq 1 50); do [ -S /run/cells/web.sock ] && chgrp www-data /run/cells/web.sock && chmod 0660 /run/cells/web.sock && exit 0; sleep 0.1; done; exit 1'
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=cells
+RuntimeDirectoryMode=0755
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target

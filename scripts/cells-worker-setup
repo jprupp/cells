@@ -1,0 +1,67 @@
+#!/bin/bash
+# Idempotent setup for the unprivileged `cells` system user on a worker host.
+# Usage: sudo scripts/cells-worker-setup [--pubkey "ssh-ed25519 ..."]
+set -euo pipefail
+
+PUBKEY=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --pubkey) PUBKEY="${2:?missing pubkey}"; shift 2 ;;
+    *) echo "usage: $0 [--pubkey KEY]" >&2; exit 2 ;;
+  esac
+done
+
+if ! id cells &>/dev/null; then
+  useradd --system --create-home --home-dir /var/lib/cells --shell /bin/bash --groups kvm cells
+else
+  usermod -aG kvm cells
+fi
+passwd -l cells >/dev/null 2>&1 || true
+
+# Ensure subordinate UID/GID ranges exist for rootless Podman
+if ! grep -q '^cells:' /etc/subuid 2>/dev/null || ! grep -q '^cells:' /etc/subgid 2>/dev/null; then
+  RANGE=$(python3 - <<'PY'
+from pathlib import Path
+max_end = 100000
+for p in ("/etc/subuid", "/etc/subgid"):
+    path = Path(p)
+    if not path.is_file():
+        continue
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split(":")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            max_end = max(max_end, int(parts[1]) + int(parts[2]))
+start = ((max_end + 65535) // 65536) * 65536
+print(f"{start}-{start + 65535}")
+PY
+)
+  if ! grep -q '^cells:' /etc/subuid 2>/dev/null; then
+    usermod --add-subuids "$RANGE" cells
+  fi
+  if ! grep -q '^cells:' /etc/subgid 2>/dev/null; then
+    usermod --add-subgids "$RANGE" cells
+  fi
+fi
+
+loginctl enable-linger cells
+
+install -d -m 700 -o cells -g cells /var/lib/cells/.ssh
+install -d -m 750 -o cells -g cells /var/lib/cells/.cache/cells /var/lib/cells/.cache/cells/containers/storage
+cat > /var/lib/cells/.cache/cells/CACHEDIR.TAG <<'TAG'
+Signature: 8a477f597d28d172789f06886806bc55
+# Created by cells — ephemeral VM overlays, container storage, and cached images.
+TAG
+chown cells:cells /var/lib/cells/.cache/cells/CACHEDIR.TAG
+chattr +C /var/lib/cells/.cache/cells 2>/dev/null || true
+
+if [[ -n "$PUBKEY" ]]; then
+  AUTH="/var/lib/cells/.ssh/authorized_keys"
+  LINE="no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ${PUBKEY}"
+  touch "$AUTH"
+  grep -qxF "$LINE" "$AUTH" || echo "$LINE" >> "$AUTH"
+  chown cells:cells "$AUTH"
+  chmod 600 "$AUTH"
+  echo "cells worker ready (SSH pubkey + rootless Podman subuids installed)."
+else
+  echo "cells worker user ready (rootless Podman subuids configured). Install the hub's cells SSH pubkey into /var/lib/cells/.ssh/authorized_keys (0600 cells:cells)."
+fi

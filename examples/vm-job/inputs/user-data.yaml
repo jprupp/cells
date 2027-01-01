@@ -1,0 +1,18 @@
+#cloud-config
+# Example cloud-init payload for a cells VM job.
+# Emits logs and the CELLS_JOB_EXIT=<rc> sentinel to /dev/virtio-ports/job.log,
+# writes output artifacts as a tar stream to /dev/virtio-ports/job.outputs,
+# and powers off the VM.
+runcmd:
+  - |
+    set -eu
+    exec > /dev/virtio-ports/job.log 2>&1
+    mkdir -p /job/artifacts
+    echo "hello from cells VM"
+    uname -a > /job/artifacts/uname.txt
+    if [ -e /dev/virtio-ports/job.outputs ]; then
+      tar -C /job/artifacts -cf /dev/virtio-ports/job.outputs .
+    fi
+    echo "CELLS_JOB_EXIT=0"
+    sync
+    systemctl poweroff

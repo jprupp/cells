@@ -1,0 +1,97 @@
+#!/bin/bash
+# Idempotent hub installer for cells.
+# Usage: sudo scripts/cells-hub-install --hosts /path/to/hosts.toml [--user USER] [--install-dir /opt/cells] [--state-dir /srv/cells] [--web-group www-data]
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+HOSTS_SRC=""
+CLIENT_USER="${SUDO_USER:-}"
+INSTALL_DIR="/opt/cells"
+STATE_DIR="/srv/cells"
+WEB_GROUP="www-data"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --hosts) HOSTS_SRC="${2:?missing hosts.toml path}"; shift 2 ;;
+    --user) CLIENT_USER="${2:?missing username}"; shift 2 ;;
+    --install-dir) INSTALL_DIR="${2:?missing install dir}"; shift 2 ;;
+    --state-dir) STATE_DIR="${2:?missing state dir}"; shift 2 ;;
+    --web-group) WEB_GROUP="${2:?missing web group}"; shift 2 ;;
+    -h|--help)
+      echo "usage: sudo $0 --hosts PATH [--user USER] [--install-dir /opt/cells] [--state-dir /srv/cells] [--web-group www-data]"
+      exit 0
+      ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$HOSTS_SRC" || ! -f "$HOSTS_SRC" ]]; then
+  echo "cells-hub-install: --hosts PATH is required and must exist (see examples/hosts.toml)" >&2
+  exit 2
+fi
+
+# 1. Create dedicated unprivileged cells system user + fleet SSH key
+"$REPO/scripts/cells-worker-setup"
+if [[ -n "$CLIENT_USER" ]] && id "$CLIENT_USER" &>/dev/null; then
+  if ! id -nG "$CLIENT_USER" | grep -qw cells; then
+    usermod -aG cells "$CLIENT_USER"
+  fi
+fi
+
+KEY=/var/lib/cells/.ssh/id_ed25519
+if [[ ! -f "$KEY" ]]; then
+  su -s /bin/bash -c "ssh-keygen -q -t ed25519 -N '' -C 'cells@$(hostname -s)' -f '$KEY'" cells
+fi
+chmod 600 "$KEY"
+chmod 644 "${KEY}.pub"
+
+# 2. Install code & config into $INSTALL_DIR
+install -d -m 755 -o root -g cells "$INSTALL_DIR" "$INSTALL_DIR/config"
+rsync -a --delete --exclude='__pycache__' "$REPO/cells/" "$INSTALL_DIR/cells/"
+install -m 640 -o root -g cells "$HOSTS_SRC" "$INSTALL_DIR/config/cells-hosts.toml"
+chown -R root:cells "$INSTALL_DIR/cells"
+chmod -R a+rX "$INSTALL_DIR/cells"
+
+# 3. Runtime state root under $STATE_DIR
+install -d -m 750 -o cells -g cells \
+  "$STATE_DIR" "$STATE_DIR/state" "$STATE_DIR/blobs" "$STATE_DIR/store" \
+  "$STATE_DIR/cache/images" "$STATE_DIR/staging" "$STATE_DIR/local-spool"
+chattr +C "$STATE_DIR/cache/images" "$STATE_DIR/local-spool" 2>/dev/null || true
+
+# 4. Systemd unit
+WEB_CHGRP=""
+if getent group "$WEB_GROUP" >/dev/null 2>&1; then
+  WEB_CHGRP="ExecStartPost=+/bin/bash -c 'for _ in \$(seq 1 50); do [ -S /run/cells/web.sock ] && chgrp ${WEB_GROUP} /run/cells/web.sock && chmod 0660 /run/cells/web.sock && exit 0; sleep 0.1; done; exit 1'"
+fi
+
+cat > /etc/systemd/system/cells.service <<UNIT
+[Unit]
+Description=cells cross-machine VM and container job runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cells
+Group=cells
+SupplementaryGroups=kvm
+Environment=PYTHONPATH=${INSTALL_DIR}
+WorkingDirectory=${INSTALL_DIR}
+ExecStart=/usr/bin/python3 -m cells.daemon --root ${STATE_DIR} --hosts ${INSTALL_DIR}/config/cells-hosts.toml
+${WEB_CHGRP}
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=cells
+RuntimeDirectoryMode=0755
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now cells.service
+
+echo "cells hub installed (${INSTALL_DIR}, state ${STATE_DIR})."
+echo "Install this SSH pubkey on remote workers via: sudo scripts/cells-worker-setup --pubkey \"\$(cat ${KEY}.pub)\""
+cat "${KEY}.pub"

@@ -1,0 +1,60 @@
+# Example fleet registry for cells.
+# Copy and adapt hostnames, IPs, resource budgets, and network constraints for your fleet.
+
+[[hosts]]
+name = "laptop"
+transport = "ssh"
+ssh_host = "laptop.local"
+user = "cells"
+spool = "~/.cache/cells"
+capabilities = ["kvm", "podman"]
+placement_weight = 100
+max_jobs = 3
+max_vcpus = 16
+max_memory_mb = 24576
+reserve_mem_mb = 4096
+reserve_disk_gb = 30
+avoid_production_ok = true
+stop_on_battery = true
+allowed_gateways = ["192.0.2.1"]
+allowed_subnets = ["192.0.2.0/24"]
+cgroup_cpu_weight = 30
+cgroup_swap_max_mb = 1024
+oom_score_adj = 900
+
+[[hosts]]
+name = "desktop"
+transport = "ssh"
+ssh_host = "192.0.2.20"
+user = "cells"
+spool = "~/.cache/cells"
+capabilities = ["kvm", "podman"]
+placement_weight = 60
+max_jobs = 2
+max_vcpus = 16
+max_memory_mb = 16384
+reserve_mem_mb = 4096
+reserve_disk_gb = 40
+avoid_production_ok = true
+stop_on_battery = false
+cgroup_cpu_weight = 30
+cgroup_swap_max_mb = 1024
+oom_score_adj = 900
+
+[[hosts]]
+name = "hub"
+transport = "local"
+user = "cells"
+spool = "/srv/cells/local-spool"
+capabilities = ["kvm", "podman"]
+placement_weight = 10
+max_jobs = 1
+max_vcpus = 2
+max_memory_mb = 12288
+reserve_mem_mb = 8192
+reserve_disk_gb = 100
+avoid_production_ok = false
+stop_on_battery = false
+cgroup_cpu_weight = 20
+cgroup_swap_max_mb = 1024
+oom_score_adj = 900

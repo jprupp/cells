@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cells"
+version = "0.2.0"
+description = "Cross-machine KVM VM and rootless Podman job runner with zero worker daemons"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.12"
+authors = [{name = "Jean-Pierre Rupp"}]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jprupp/cells"
+Repository = "https://github.com/jprupp/cells"
+
+[project.scripts]
+cells = "cells.cli:main"
+cells-daemon = "cells.daemon:main"
+
+[tool.setuptools.packages.find]
+include = ["cells*"]
+
+[tool.setuptools.package-data]
+cells = ["static/*"]

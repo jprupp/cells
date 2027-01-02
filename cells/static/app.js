@@ -410,13 +410,13 @@
     const activeHosts = hostOrder.filter((h) => withTimes.some((j) => j.host === h));
     const hostsToDraw = activeHosts.length ? activeHosts : hostOrder;
 
-    const isNarrow = window.innerWidth <= 640;
+    const isNarrow = window.innerWidth <= 720;
     const W = isNarrow ? 340 : 1040;
-    const padL = isNarrow ? 48 : 80;
+    const padL = isNarrow ? 64 : 88;
     const padR = 8;
-    const padT = 18;
-    const laneH = isNarrow ? 11 : 15;
-    const laneGap = 3;
+    const padT = isNarrow ? 24 : 26;
+    const laneH = isNarrow ? 16 : 22;
+    const laneGap = 4;
     const hostPad = 6;
 
     const hostBlocks = hostsToDraw.map((h) => {
@@ -449,13 +449,13 @@
       const anchor = frac === 0 ? "start" : frac === 1 ? "end" : "middle";
       const label = fmtHM(minT + frac * span);
       svg += `<line x1="${x.toFixed(1)}" y1="${padT - 2}" x2="${x.toFixed(1)}" y2="${totalH - 2}" stroke="var(--rule)" stroke-width="0.7" />`;
-      svg += `<text x="${x.toFixed(1)}" y="11" text-anchor="${anchor}" fill="var(--muted)" font-size="9.5" font-family="ui-monospace,monospace">${label}</text>`;
+      svg += `<text x="${x.toFixed(1)}" y="${isNarrow ? 15 : 16}" text-anchor="${anchor}" fill="var(--muted)" font-size="${isNarrow ? 14 : 15}" font-family="ui-monospace,monospace">${label}</text>`;
     }
 
     let y = padT;
     for (const blk of hostBlocks) {
       const blockH = blk.lanes * (laneH + laneGap) + hostPad * 2;
-      svg += `<text x="2" y="${(y + hostPad + laneH - 2).toFixed(1)}" fill="var(--ink)" font-weight="700" font-size="${isNarrow ? 9.5 : 11}" font-family="ui-monospace,monospace">${esc(blk.host)}</text>`;
+      svg += `<text x="2" y="${(y + hostPad + laneH - 3).toFixed(1)}" fill="var(--ink)" font-weight="700" font-size="${isNarrow ? 14 : 16}" font-family="ui-monospace,monospace">${esc(blk.host)}</text>`;
       for (const item of blk.placed) {
         const j = item.job;
         const x1 = padL + ((j.started_at - minT) / span) * (W - padL - padR);
@@ -463,12 +463,12 @@
         const by = y + hostPad + item.lane * (laneH + laneGap);
         const col = stateColor(j.state);
         const durTxt = fmtDur(item.endT - j.started_at);
-        const showLabel = !isNarrow && w > 54;
+        const showLabel = !isNarrow && w > 72;
         svg += `<g class="tl-bar" data-job="${esc(j.id)}" style="cursor:pointer">
           <rect x="${x1.toFixed(1)}" y="${by.toFixed(1)}" width="${w.toFixed(1)}" height="${laneH}" fill="${col}">
             <title>${esc(j.id)} · ${esc(j.state)} · ${durTxt}</title>
           </rect>
-          ${showLabel ? `<text x="${(x1 + 4).toFixed(1)}" y="${(by + laneH - 4).toFixed(1)}" fill="#ffffff" font-size="8.5" font-weight="700" font-family="ui-monospace,monospace">${esc(durTxt)}</text>` : ""}
+          ${showLabel ? `<text x="${(x1 + 6).toFixed(1)}" y="${(by + laneH - 5).toFixed(1)}" fill="#ffffff" font-size="13" font-weight="700" font-family="ui-monospace,monospace">${esc(durTxt)}</text>` : ""}
         </g>`;
       }
       y += blockH;

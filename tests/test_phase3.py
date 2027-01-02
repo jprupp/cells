@@ -172,6 +172,38 @@ class Phase3(unittest.TestCase):
         s_warm = score_host(h, low_load_high_mem, [], cache_hit=True)
         self.assertGreater(s_warm, s_good)
 
+    def test_score_host_prefers_cpu_psi_over_load1(self):
+        from cells.worker import _cpu_pressure_avg60
+
+        h = _host(placement_weight=50)
+        # High load1 (e.g. I/O wait) but low CPU PSI should beat low load1 with high CPU PSI.
+        io_wait_host = {"mem_available_mb": 20000, "load1": 12.0, "cpu_pressure_avg60": 2.0}
+        cpu_starved_host = {"mem_available_mb": 20000, "load1": 1.0, "cpu_pressure_avg60": 80.0}
+        self.assertGreater(
+            score_host(h, io_wait_host, [], cache_hit=False),
+            score_host(h, cpu_starved_host, [], cache_hit=False),
+        )
+        # Penalty is capped at 30.0 (same cap as load1).
+        self.assertEqual(
+            score_host(h, {"mem_available_mb": 20000, "cpu_pressure_avg60": 100.0}, [], cache_hit=False),
+            score_host(h, {"mem_available_mb": 20000, "cpu_pressure_avg60": 200.0}, [], cache_hit=False),
+        )
+        # Explicit None falls back to load1.
+        self.assertEqual(
+            score_host(h, {"mem_available_mb": 20000, "load1": 4.0, "cpu_pressure_avg60": None}, [], cache_hit=False),
+            score_host(h, {"mem_available_mb": 20000, "load1": 4.0}, [], cache_hit=False),
+        )
+        # Parser test.
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "cpu"
+            p.write_text(
+                "some avg10=1.50 avg60=3.25 avg300=4.00 total=123456\n"
+                "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_cpu_pressure_avg60(str(p)), 3.25)
+            self.assertIsNone(_cpu_pressure_avg60(str(Path(d) / "missing")))
+
     def test_preemption_clears_host_and_enforces_limit(self):
         with tempfile.TemporaryDirectory() as d:
             db = Database(CellsPaths(Path(d)))

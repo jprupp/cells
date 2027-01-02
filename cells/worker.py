@@ -50,6 +50,18 @@ with open("/proc/meminfo", encoding="utf-8") as f:
             break
 with open("/proc/loadavg", encoding="utf-8") as f:
     load1 = float(f.read().split()[0])
+cpu_psi_avg60 = None
+try:
+    with open("/proc/pressure/cpu", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("some "):
+                for tok in line.split()[1:]:
+                    if tok.startswith("avg60="):
+                        cpu_psi_avg60 = round(float(tok.split("=", 1)[1]), 2)
+                        break
+                break
+except (OSError, ValueError):
+    cpu_psi_avg60 = None
 st = os.statvfs(spool)
 free_gb = (st.f_bavail * st.f_frsize) / (1 << 30)
 
@@ -186,6 +198,7 @@ print(json.dumps({
     "spool": str(spool),
     "mem_available_mb": round(mem_mb, 2),
     "load1": round(load1, 2),
+    "cpu_pressure_avg60": cpu_psi_avg60,
     "spool_free_gb": round(free_gb, 2),
     "on_battery": on_bat,
     "network_ok": net_ok,
@@ -268,6 +281,20 @@ def _mem_available_mb() -> float:
 def _load1() -> float:
     with open("/proc/loadavg", encoding="utf-8") as f:
         return float(f.read().split()[0])
+
+
+def _cpu_pressure_avg60(path: str = "/proc/pressure/cpu") -> float | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("some "):
+                    for tok in line.split()[1:]:
+                        if tok.startswith("avg60="):
+                            return round(float(tok.split("=", 1)[1]), 2)
+                    break
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _free_gb(path: Path) -> float:
@@ -367,6 +394,7 @@ def probe_local(host: HostConfig) -> dict[str, Any]:
         "spool": str(spool),
         "mem_available_mb": round(_mem_available_mb(), 2),
         "load1": round(_load1(), 2),
+        "cpu_pressure_avg60": _cpu_pressure_avg60(),
         "spool_free_gb": round(_free_gb(spool), 2),
         "on_battery": on_bat,
         "network_ok": net_ok,

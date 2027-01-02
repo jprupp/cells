@@ -95,11 +95,15 @@ def score_host(
     cache_hit: bool,
     clamped_vcpus: bool = False,
 ) -> float:
-    """Higher score is better: favors higher placement_weight, full vCPUs, warm cache, more free RAM, lower load."""
+    """Higher score is better: favors higher placement_weight, full vCPUs, warm cache, more free RAM, lower CPU pressure (or load1 fallback)."""
     score = float(host.placement_weight) * 10.0
     eff_gb = max(0.0, effective_mem_available(float(probe.get("mem_available_mb", 0.0)), active) / 1024.0)
     score += min(eff_gb, 32.0)
-    score -= min(float(probe.get("load1", 0.0)) * 3.0, 30.0)
+    cpu_psi = probe.get("cpu_pressure_avg60")
+    if cpu_psi is not None:
+        score -= min(float(cpu_psi) * 0.3, 30.0)
+    else:
+        score -= min(float(probe.get("load1", 0.0)) * 3.0, 30.0)
     if cache_hit:
         score += 25.0
     if clamped_vcpus:

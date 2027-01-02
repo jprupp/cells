@@ -90,7 +90,7 @@ A host admits a job iff:
 8. `effective_mem_mb >= job.memory_mb + host.reserve_mem_mb`.
 9. `probe.spool_free_gb >= job.disk_gb + host.reserve_disk_gb`.
 
-Scoring favors higher `placement_weight`, warm local image cache (`+25`), higher `effective_mem_mb`, lower `load1`, and penalizes clamped vCPUs (`-100`).
+Scoring favors higher `placement_weight`, warm local image cache (`+25`), higher `effective_mem_mb`, lower `cpu_pressure_avg60` (from `/proc/pressure/cpu`, falling back to `load1`), and penalizes clamped vCPUs (`-100`).
 
 ### Detached Transient Units & Crash Recovery
 

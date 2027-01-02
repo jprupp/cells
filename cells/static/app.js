@@ -36,24 +36,29 @@
     return `${v.toFixed(i >= 2 ? 1 : 0)} ${u[i]}`;
   }
 
+  function fmtGiB(mb) {
+    if (mb == null) return "-";
+    return `${(Number(mb) / 1024).toFixed(Number(mb) % 1024 === 0 ? 0 : 1)}G`;
+  }
+
   function fmtDur(sec) {
     if (sec == null || sec < 0) return "-";
     sec = Math.round(sec);
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     const s = sec % 60;
-    if (h > 0) return `${h}h ${m}m`;
-    if (m > 0) return `${m}m ${s}s`;
+    if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+    if (m > 0) return `${m}m${String(s).padStart(2, "0")}s`;
     return `${s}s`;
   }
 
   function fmtRel(ts) {
     if (!ts) return "-";
     const d = Math.max(0, Math.round(Date.now() / 1000 - ts));
-    if (d < 60) return `${d}s ago`;
-    if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-    if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-    return `${Math.floor(d / 86400)}d ago`;
+    if (d < 60) return `${d}s`;
+    if (d < 3600) return `${Math.floor(d / 60)}m`;
+    if (d < 86400) return `${Math.floor(d / 3600)}h`;
+    return `${Math.floor(d / 86400)}d`;
   }
 
   function fmtHM(ts) {
@@ -61,18 +66,17 @@
     return d.toISOString().slice(11, 16);
   }
 
-  function statePill(st) {
-    const cls =
-      st === "succeeded"
-        ? "pill-ok"
-        : st === "running" || st === "staging" || st === "collecting"
-          ? "pill-info"
-          : st === "queued"
-            ? "pill-warn"
-            : st === "failed" || st === "timed_out"
-              ? "pill-err"
-              : "pill-muted";
-    return `<span class="pill ${cls}">${esc(st)}</span>`;
+  function stateColor(st) {
+    if (st === "succeeded") return "var(--green)";
+    if (st === "running" || st === "staging" || st === "collecting") return "var(--blue)";
+    if (st === "queued") return "var(--amber)";
+    if (st === "failed" || st === "timed_out") return "var(--red)";
+    return "var(--muted)";
+  }
+
+  function stateLabel(st) {
+    const color = stateColor(st);
+    return `<span class="st-label" style="--st-color:${color}"><span class="st-sq" aria-hidden="true"></span>${esc(st)}</span>`;
   }
 
   function renderKpis(ov) {
@@ -81,35 +85,44 @@
     const queued = c.queued || 0;
     const ok = c.succeeded || 0;
     const bad = (c.failed || 0) + (c.timed_out || 0);
+    const canceled = c.canceled || 0;
+    const finished = ok + bad;
+    const passRate = finished > 0 ? `${Math.round((ok / finished) * 100)}%` : "-";
     const workers = ov.workers || [];
     const online = workers.filter((w) => w.reachable === true && !w.paused).length;
     const cache = ov.cache || { total_bytes: ov.cache_bytes || 0, layer_count: 0, ref_count: 0 };
 
+    const activeJobs = ov.active_jobs || [];
+    const totalActiveCpus = activeJobs.reduce((acc, j) => acc + Number((j.manifest || {}).vcpus || 0), 0);
+    const totalCapCpus = workers.reduce((acc, w) => acc + Number((w.config || {}).max_vcpus || 0), 0);
+    const queuedJobs = (state.jobs || []).filter((j) => j.state === "queued");
+    const queuedMemMb = queuedJobs.reduce((acc, j) => acc + Number((j.manifest || {}).memory_mb || 0), 0);
+
     $("kpi-strip").innerHTML = `
-      <button type="button" class="kpi ${state.filterState === "running" ? "active-kpi" : ""}" data-filter="running" title="Show active cells">
+      <button type="button" class="kpi ${state.filterState === "running" ? "active-kpi" : ""}" data-filter="running" style="--kpi-accent:var(--blue);--kpi-val-color:${active ? "var(--blue)" : "var(--ink)"}" title="Show active cells">
         <div class="kpi-label">Active</div>
         <div class="kpi-val mono">${active}</div>
-        <div class="kpi-sub">${online}/${workers.length} hosts</div>
+        <div class="kpi-sub">${online}/${workers.length} online${totalCapCpus ? ` · ${totalActiveCpus}/${totalCapCpus}c` : ""}</div>
       </button>
-      <button type="button" class="kpi ${state.filterState === "queued" ? "active-kpi" : ""}" data-filter="queued" title="Show queued cells">
+      <button type="button" class="kpi ${state.filterState === "queued" ? "active-kpi" : ""}" data-filter="queued" style="--kpi-accent:var(--amber);--kpi-val-color:${queued ? "var(--amber)" : "var(--ink)"}" title="Show queued cells">
         <div class="kpi-label">Queued</div>
         <div class="kpi-val mono">${queued}</div>
-        <div class="kpi-sub">waiting</div>
+        <div class="kpi-sub">${queued ? `${fmtGiB(queuedMemMb)} req` : "idle queue"}</div>
       </button>
-      <button type="button" class="kpi ${state.filterState === "succeeded" ? "active-kpi" : ""}" data-filter="succeeded" title="Show succeeded cells">
+      <button type="button" class="kpi ${state.filterState === "succeeded" ? "active-kpi" : ""}" data-filter="succeeded" style="--kpi-accent:var(--green);--kpi-val-color:var(--green)" title="Show succeeded cells">
         <div class="kpi-label">Succeeded</div>
-        <div class="kpi-val mono" style="color:var(--ok)">${ok}</div>
-        <div class="kpi-sub">exit 0</div>
+        <div class="kpi-val mono">${ok}</div>
+        <div class="kpi-sub">rate ${passRate}</div>
       </button>
-      <button type="button" class="kpi ${state.filterState === "failed" ? "active-kpi" : ""}" data-filter="failed" title="Show failed / timed out cells">
+      <button type="button" class="kpi ${state.filterState === "failed" ? "active-kpi" : ""}" data-filter="failed" style="--kpi-accent:var(--red);--kpi-val-color:${bad ? "var(--red)" : "var(--ink)"}" title="Show failed / timed out cells">
         <div class="kpi-label">Failed</div>
-        <div class="kpi-val mono" style="color:${bad ? "var(--err)" : "inherit"}">${bad}</div>
-        <div class="kpi-sub">${c.canceled || 0} stop</div>
+        <div class="kpi-val mono">${bad}</div>
+        <div class="kpi-sub">${canceled} canceled</div>
       </button>
-      <button type="button" class="kpi" data-jump="cache-section" title="Jump to image cache">
-        <div class="kpi-label">Cache</div>
+      <button type="button" class="kpi" data-jump="cache-section" style="--kpi-accent:var(--violet)" title="Jump to image cache">
+        <div class="kpi-label">Image Cache</div>
         <div class="kpi-val mono">${fmtBytes(cache.total_bytes)}</div>
-        <div class="kpi-sub">${cache.ref_count || 0} refs · ${cache.layer_count || 0}L</div>
+        <div class="kpi-sub">${cache.ref_count || 0} refs · ${cache.layer_count || 0} layers</div>
       </button>
     `;
 
@@ -125,141 +138,252 @@
     });
   }
 
-  function buildSparkline(samples) {
-    if (!samples || samples.length < 2) {
-      return `<div class="spark-box"><div class="spark-head"><span>24 h telemetry</span><span>no samples yet</span></div></div>`;
-    }
-    const W = 300;
-    const H = 36;
-    const mems = samples.map((s) => Number(s.mem_available_mb ?? 0));
-    const loads = samples.map((s) => Number(s.load1 ?? 0));
-    const maxMem = Math.max(1024, ...mems);
-    const maxLoad = Math.max(4, ...loads);
-
-    const ptsMem = mems
-      .map((v, i) => {
-        const x = (i / (mems.length - 1)) * W;
-        const y = H - (v / maxMem) * (H - 6) - 3;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-    const areaMem = `0,${H} ${ptsMem} ${W},${H}`;
-
-    const ptsLoad = loads
-      .map((v, i) => {
-        const x = (i / (loads.length - 1)) * W;
-        const y = H - (v / maxLoad) * (H - 6) - 3;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-
-    const lastMem = (mems[mems.length - 1] / 1024).toFixed(1);
-    const lastLoad = loads[loads.length - 1].toFixed(2);
-    return `
-      <div class="spark-box">
-        <div class="spark-head">
-          <span>RAM (blue) · Load (amber)</span>
-          <span class="mono">${lastMem}G · ${lastLoad}</span>
+  function buildSingleSeriesChart({ label, color, values, unit, floorMin, floorMax, refValue, refColor, refLabel }) {
+    const clean = (values || []).map((v) => Number(v ?? 0));
+    if (clean.length < 2) {
+      return `
+        <div class="wc-band wc-chart">
+          <div class="chart-head">
+            <span class="chart-title"><span class="dot-sq" style="background:${color}"></span>${esc(label)}</span>
+            <span class="chart-val muted">--</span>
+          </div>
+          <div class="chart-empty">awaiting samples</div>
+          <div class="chart-range"><span>24h</span><span>no history</span></div>
         </div>
-        <svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-          <polygon points="${areaMem}" fill="color-mix(in srgb, var(--accent) 20%, transparent)" />
-          <polyline points="${ptsMem}" fill="none" stroke="var(--accent)" stroke-width="1.6" />
-          <polyline points="${ptsLoad}" fill="none" stroke="var(--warn)" stroke-width="1.4" stroke-dasharray="3 2" />
+      `;
+    }
+
+    const W = 280;
+    const H = 40;
+    const dataMin = Math.min(...clean);
+    const dataMax = Math.max(...clean);
+    const minV = floorMin != null ? Math.min(floorMin, dataMin) : dataMin;
+    const maxV = Math.max(floorMax ?? 1, dataMax, refValue != null ? refValue * 1.15 : 0);
+    const span = Math.max(0.01, maxV - minV);
+
+    const yOf = (v) => H - 3 - ((v - minV) / span) * (H - 6);
+    const pts = clean
+      .map((v, i) => `${((i / (clean.length - 1)) * W).toFixed(1)},${yOf(v).toFixed(1)}`)
+      .join(" ");
+    const area = `0,${H} ${pts} ${W},${H}`;
+    const last = clean[clean.length - 1];
+
+    let refLine = "";
+    if (refValue != null && refValue >= minV && refValue <= maxV) {
+      const ry = yOf(refValue).toFixed(1);
+      refLine = `<line x1="0" y1="${ry}" x2="${W}" y2="${ry}" stroke="${refColor || "var(--red)"}" stroke-width="1" stroke-dasharray="3 2" opacity="0.85" />`;
+    }
+
+    const gridLines = `
+      <line x1="0" y1="${(H * 0.25).toFixed(1)}" x2="${W}" y2="${(H * 0.25).toFixed(1)}" stroke="var(--rule)" stroke-width="0.6" opacity="0.6" />
+      <line x1="0" y1="${(H * 0.5).toFixed(1)}" x2="${W}" y2="${(H * 0.5).toFixed(1)}" stroke="var(--rule)" stroke-width="0.6" opacity="0.6" />
+      <line x1="0" y1="${(H * 0.75).toFixed(1)}" x2="${W}" y2="${(H * 0.75).toFixed(1)}" stroke="var(--rule)" stroke-width="0.6" opacity="0.6" />
+    `;
+
+    const fmt = (v) => (unit === "G" ? `${v.toFixed(1)}G` : v.toFixed(2));
+    const rightMeta = refLabel ? `${refLabel}` : `max ${fmt(dataMax)}`;
+
+    return `
+      <div class="wc-band wc-chart">
+        <div class="chart-head">
+          <span class="chart-title"><span class="dot-sq" style="background:${color}"></span>${esc(label)}</span>
+          <span class="chart-val" style="color:${color}">${fmt(last)}</span>
+        </div>
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+          ${gridLines}
+          <polygon points="${area}" fill="color-mix(in srgb, ${color} 18%, transparent)" />
+          ${refLine}
+          <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" />
         </svg>
+        <div class="chart-range">
+          <span>min ${fmt(dataMin)}</span>
+          <span>${esc(rightMeta)}</span>
+        </div>
       </div>
     `;
   }
 
   function renderWorkers(workers) {
+    const grid = $("workers-grid");
     if (!workers || !workers.length) {
-      $("workers-grid").innerHTML = `<div class="empty-card">No workers configured.</div>`;
+      grid.innerHTML = `<div class="empty-band">No workers configured.</div>`;
       return;
     }
-    $("workers-grid").innerHTML = workers
-      .map((w) => {
+
+    const totalSlots = workers.reduce((acc, w) => acc + Number((w.config || {}).max_jobs || 0), 0);
+    const usedSlots = workers.reduce((acc, w) => acc + (w.active_jobs || []).length, 0);
+    const totalMemAvailMb = workers.reduce((acc, w) => {
+      const p = w.probe || w.latest_sample || {};
+      return acc + Number(p.mem_available_mb || 0);
+    }, 0);
+    $("workers-summary").textContent = `${workers.length} hosts · ${usedSlots}/${totalSlots} slots · ${fmtGiB(totalMemAvailMb)} avail`;
+
+    const cols = Math.min(3, workers.length);
+    grid.style.setProperty("--worker-cols", String(cols));
+
+    const now = Date.now() / 1000;
+
+    grid.innerHTML = workers
+      .map((w, idx) => {
         const cfg = w.config || {};
         const probe = w.probe || w.latest_sample || {};
-        const badges = [];
+        const samples = w.samples || [];
+
+        let statusAccent = "var(--muted)";
+        const flags = [];
         if (w.paused) {
-          badges.push(`<span class="pill pill-warn">${w.hard_pause ? "HARD PAUSED" : "PAUSED"}</span>`);
+          statusAccent = "var(--amber)";
+          flags.push(`<span class="flag-warn">${w.hard_pause ? "HARD PAUSE" : "PAUSED"}</span>`);
         } else if (w.reachable === true) {
-          badges.push(`<span class="pill pill-ok">ONLINE</span>`);
+          statusAccent = "var(--green)";
+          flags.push(`<span class="flag-ok">ONLINE</span>`);
         } else if (w.reachable === false) {
-          badges.push(`<span class="pill pill-err">OFFLINE</span>`);
+          statusAccent = "var(--red)";
+          flags.push(`<span class="flag-err">OFFLINE</span>`);
         } else {
-          badges.push(`<span class="pill pill-muted">IDLE</span>`);
+          flags.push(`<span class="flag-muted">IDLE</span>`);
         }
         if (cfg.stop_on_battery) {
-          badges.push(
-            probe.on_battery
-              ? `<span class="pill pill-err">BAT</span>`
-              : `<span class="pill pill-ok">AC</span>`
-          );
+          flags.push(probe.on_battery ? `<span class="flag-err">BAT</span>` : `<span class="flag-ok">AC</span>`);
         }
         if ((cfg.allowed_gateways || []).length || (cfg.allowed_subnets || []).length) {
-          badges.push(
-            probe.network_ok === false
-              ? `<span class="pill pill-err">OFF LAN</span>`
-              : `<span class="pill pill-ok">LAN</span>`
-          );
+          flags.push(probe.network_ok === false ? `<span class="flag-err">OFF-LAN</span>` : `<span class="flag-ok">LAN</span>`);
         }
 
-        const maxJobs = cfg.max_jobs || 1;
         const active = w.active_jobs || [];
-        const dots = Array.from({ length: maxJobs }, (_, i) =>
-          `<span class="slot-dot ${i < active.length ? "filled" : ""}"></span>`
-        ).join("");
-
+        const maxJobs = cfg.max_jobs || 1;
+        const maxVcpus = cfg.max_vcpus || 0;
+        const usedVcpus = active.reduce((acc, j) => acc + Number(j.vcpus || 0), 0);
         const capMem = cfg.max_memory_mb || 16384;
-        const usedMem = active.reduce((acc, j) => acc + (j.current_mem_mb || 0), 0);
-        const unfaulted = w.unfaulted_mb || 0;
+        const usedMem = active.reduce((acc, j) => acc + Number(j.current_mem_mb || 0), 0);
+        const unfaulted = Number(w.unfaulted_mb || 0);
+        const reserveMem = cfg.reserve_mem_mb != null ? Number(cfg.reserve_mem_mb) : null;
+        const preemptMem = cfg.preempt_below_mem_mb != null ? Number(cfg.preempt_below_mem_mb) : null;
+
         const pctUsed = Math.min(100, (usedMem / capMem) * 100);
         const pctUnf = Math.min(100 - pctUsed, (unfaulted / capMem) * 100);
-        const memAvail = probe.mem_available_mb != null ? `${(probe.mem_available_mb / 1024).toFixed(1)}G` : "-";
-        const spoolFree = probe.spool_free_gb != null ? `${Number(probe.spool_free_gb).toFixed(0)}G` : "-";
-        const loadStr = probe.load1 != null ? Number(probe.load1).toFixed(2) : "-";
 
-        const chips = active.length
-          ? `<div class="active-chips">${active
-              .map(
-                (j) =>
-                  `<button class="cell-chip mono" type="button" title="${esc(j.id)}" data-job="${esc(j.id)}">[${j.runtime === "container" ? "ctr" : "vm"}] ${esc(j.id)}</button>`
-              )
-              .join("")}</div>`
-          : "";
+        const slotBlocks = Array.from({ length: maxJobs }, (_, i) => {
+          const j = active[i];
+          if (!j) return `<span class="slot-blk"></span>`;
+          return `<span class="slot-blk ${j.runtime === "container" ? "filled-ctr" : "filled"}" title="${esc(j.id)}"></span>`;
+        }).join("");
+
+        const roleTxt = cfg.avoid_production_ok === false ? "prod-fallback" : (cfg.transport || "worker");
+        const weightTxt = cfg.placement_weight != null ? `w:${cfg.placement_weight}` : "";
+        const capsTxt = (cfg.capabilities || []).join(" · ");
+
+        const memAvailG = probe.mem_available_mb != null ? fmtGiB(probe.mem_available_mb) : "-";
+        const loadStr = probe.load1 != null ? Number(probe.load1).toFixed(2) : "-";
+        const spoolStr = probe.spool_free_gb != null ? `${Number(probe.spool_free_gb).toFixed(0)}G` : "-";
+        const diskWarn = cfg.reserve_disk_gb != null && probe.spool_free_gb != null && probe.spool_free_gb < cfg.reserve_disk_gb;
+
+        const memSeriesG = samples.map((s) => Number(s.mem_available_mb ?? 0) / 1024);
+        const loadSeries = samples.map((s) => Number(s.load1 ?? 0));
+        const preemptG = preemptMem != null ? preemptMem / 1024 : null;
+
+        const ramChart = buildSingleSeriesChart({
+          label: "RAM free",
+          color: "var(--blue)",
+          values: memSeriesG,
+          unit: "G",
+          floorMin: 0,
+          floorMax: Math.max(4, capMem / 1024),
+          refValue: preemptG,
+          refColor: "var(--red)",
+          refLabel: preemptG != null ? `preempt ${preemptG.toFixed(0)}G` : "",
+        });
+
+        const loadChart = buildSingleSeriesChart({
+          label: "Load 1m",
+          color: "var(--amber)",
+          values: loadSeries,
+          unit: "",
+          floorMin: 0,
+          floorMax: Math.max(2, maxVcpus ? Math.min(8, maxVcpus * 0.5) : 4),
+          refValue: null,
+          refLabel: maxVcpus ? `cap ${maxVcpus}c` : "",
+        });
+
+        const jobsHtml = active.length
+          ? active
+              .map((j) => {
+                const dur = j.started_at ? fmtDur(now - j.started_at) : "-";
+                const rtCls = j.runtime === "container" ? "rt-ctr" : "rt-vm";
+                const memTxt = j.current_mem_mb ? fmtGiB(j.current_mem_mb) : fmtGiB(j.memory_mb);
+                return `
+                  <button type="button" class="wc-job-row ${rtCls}" data-job="${esc(j.id)}" title="${esc(j.id)}">
+                    <span class="wc-job-id">${esc(j.id)}</span>
+                    <span class="wc-job-spec">${j.runtime === "container" ? "CTR" : "VM"} · ${j.vcpus}c ${memTxt} · ${dur}</span>
+                  </button>
+                `;
+              })
+              .join("")
+          : `<div class="wc-jobs-empty">no active cells</div>`;
+
+        const noRight = (idx + 1) % cols === 0 || idx === workers.length - 1;
 
         return `
-          <div class="worker-card">
-            <div class="wc-top">
-              <div class="wc-name">
-                <span class="mono">${esc(w.host)}</span>
-                <span class="slot-dots" title="${active.length}/${maxJobs} slots">${dots}</span>
+          <div class="worker-col ${noRight ? "no-right-border" : ""}" style="--w-accent:${statusAccent}">
+            <div class="wc-band wc-head">
+              <div class="wc-title-row">
+                <span class="wc-name mono">${esc(w.host)}</span>
+                <div class="wc-flags">${flags.join("")}</div>
               </div>
-              <div class="wc-badges">${badges.join("")}</div>
+              <div class="wc-submeta">
+                <span>${esc([roleTxt, weightTxt, capsTxt].filter(Boolean).join(" · "))}</span>
+                <span class="slot-blocks" title="${active.length}/${maxJobs} slots">${slotBlocks}</span>
+              </div>
             </div>
-            <div class="meter-block">
-              <div class="meter-row">
-                <span>RAM <span class="mono">${((usedMem + unfaulted) / 1024).toFixed(1)}/${(capMem / 1024).toFixed(0)}G</span></span>
-                <span class="muted mono">${memAvail} free</span>
+
+            <div class="wc-band wc-ram">
+              <div class="ram-head">
+                <span class="micro-label">RAM Committed</span>
+                <span class="mono"><strong>${fmtGiB(usedMem + unfaulted)}</strong> / ${fmtGiB(capMem)}</span>
               </div>
-              <div class="bar" title="Solid = faulted RSS, hatched = committed unfaulted RAM">
+              <div class="ram-bar" title="Solid = faulted RSS, hatched = committed unfaulted RAM">
                 <div class="bar-seg-used" style="width:${pctUsed.toFixed(1)}%"></div>
                 <div class="bar-seg-unfaulted" style="width:${pctUnf.toFixed(1)}%"></div>
               </div>
-              <div class="wc-stats">
-                <div class="wc-stat"><span>Slots</span><strong class="mono">${active.length}/${maxJobs}</strong></div>
-                <div class="wc-stat"><span>Load1</span><strong class="mono">${loadStr}</strong></div>
-                <div class="wc-stat"><span>Spool</span><strong class="mono">${spoolFree}</strong></div>
+              <div class="ram-foot">
+                <span class="ram-legend-item"><i class="dot-sq dot-blue"></i>${fmtGiB(usedMem)} rss</span>
+                <span class="ram-legend-item"><i class="dot-sq dot-amber"></i>${fmtGiB(unfaulted)} pend</span>
+                <span>${memAvailG} free${reserveMem != null ? ` · res ${fmtGiB(reserveMem)}` : ""}</span>
               </div>
             </div>
-            ${chips}
-            ${buildSparkline(w.samples || [])}
+
+            <div class="wc-band wc-stats">
+              <div class="wc-stat">
+                <span class="micro-label">Slots</span>
+                <span class="wc-stat-val" style="color:${active.length ? "var(--blue)" : "inherit"}">${active.length}/${maxJobs}</span>
+              </div>
+              <div class="wc-stat">
+                <span class="micro-label">vCPU</span>
+                <span class="wc-stat-val">${usedVcpus}/${maxVcpus || "-"}</span>
+              </div>
+              <div class="wc-stat">
+                <span class="micro-label">Load1</span>
+                <span class="wc-stat-val" style="color:${probe.load1 > (maxVcpus || 4) ? "var(--amber)" : "inherit"}">${loadStr}</span>
+              </div>
+              <div class="wc-stat">
+                <span class="micro-label">Spool</span>
+                <span class="wc-stat-val" style="color:${diskWarn ? "var(--red)" : "inherit"}">${spoolStr}</span>
+              </div>
+            </div>
+
+            ${ramChart}
+            ${loadChart}
+
+            <div class="wc-band wc-jobs">
+              <span class="micro-label">Active Cells (${active.length})</span>
+              ${jobsHtml}
+            </div>
           </div>
         `;
       })
       .join("");
 
-    $("workers-grid").querySelectorAll(".cell-chip").forEach((btn) => {
+    grid.querySelectorAll(".wc-job-row").forEach((btn) => {
       btn.addEventListener("click", () => openInspector(btn.dataset.job));
     });
   }
@@ -268,10 +392,10 @@
     const box = $("timeline-box");
     const withTimes = (jobs || [])
       .filter((j) => j.started_at && j.host)
-      .slice(0, 40)
+      .slice(0, 60)
       .sort((a, b) => a.started_at - b.started_at);
     if (!withTimes.length) {
-      box.innerHTML = `<div class="muted">No started cells yet.</div>`;
+      box.innerHTML = `<div class="muted mono">No started cells yet.</div>`;
       return;
     }
     const now = Date.now() / 1000;
@@ -287,24 +411,14 @@
     const hostsToDraw = activeHosts.length ? activeHosts : hostOrder;
 
     const isNarrow = window.innerWidth <= 640;
-    const W = isNarrow ? 340 : 880;
-    const padL = isNarrow ? 44 : 74;
+    const W = isNarrow ? 340 : 1040;
+    const padL = isNarrow ? 48 : 80;
     const padR = 8;
     const padT = 18;
     const laneH = isNarrow ? 11 : 15;
     const laneGap = 3;
-    const hostPad = 5;
+    const hostPad = 6;
 
-    const colorOf = (st) =>
-      st === "succeeded"
-        ? "var(--ok)"
-        : st === "running" || st === "staging"
-          ? "var(--accent)"
-          : st === "failed" || st === "timed_out"
-            ? "var(--err)"
-            : "var(--muted)";
-
-    // Pack concurrent jobs into non-overlapping swimlanes per host
     const hostBlocks = hostsToDraw.map((h) => {
       const hJobs = withTimes.filter((j) => j.host === h);
       const laneEnds = [];
@@ -320,42 +434,45 @@
         }
         placed.push({ job: j, lane, endT });
       }
-      const lanes = Math.max(1, laneEnds.length);
-      return { host: h, placed, lanes };
+      return { host: h, placed, lanes: Math.max(1, laneEnds.length) };
     });
 
     const totalH =
       padT +
       hostBlocks.reduce((acc, b) => acc + b.lanes * (laneH + laneGap) + hostPad * 2, 0) +
-      6;
+      4;
 
     let svg = "";
-    const ticks = isNarrow ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
+    const ticks = isNarrow ? [0, 0.5, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1];
     for (const frac of ticks) {
       const x = padL + frac * (W - padL - padR);
       const anchor = frac === 0 ? "start" : frac === 1 ? "end" : "middle";
       const label = fmtHM(minT + frac * span);
-      svg += `<line x1="${x.toFixed(1)}" y1="${padT - 3}" x2="${x.toFixed(1)}" y2="${totalH - 3}" stroke="var(--border)" stroke-width="0.8" stroke-dasharray="2 3" />`;
+      svg += `<line x1="${x.toFixed(1)}" y1="${padT - 2}" x2="${x.toFixed(1)}" y2="${totalH - 2}" stroke="var(--rule)" stroke-width="0.7" />`;
       svg += `<text x="${x.toFixed(1)}" y="11" text-anchor="${anchor}" fill="var(--muted)" font-size="9.5" font-family="ui-monospace,monospace">${label}</text>`;
     }
 
     let y = padT;
     for (const blk of hostBlocks) {
       const blockH = blk.lanes * (laneH + laneGap) + hostPad * 2;
-      svg += `<text x="2" y="${(y + hostPad + laneH - 1).toFixed(1)}" fill="var(--muted)" font-size="${isNarrow ? 9.5 : 11}" font-family="ui-monospace,monospace">${esc(blk.host)}</text>`;
+      svg += `<text x="2" y="${(y + hostPad + laneH - 2).toFixed(1)}" fill="var(--ink)" font-weight="700" font-size="${isNarrow ? 9.5 : 11}" font-family="ui-monospace,monospace">${esc(blk.host)}</text>`;
       for (const item of blk.placed) {
         const j = item.job;
         const x1 = padL + ((j.started_at - minT) / span) * (W - padL - padR);
         const w = Math.max(3, ((item.endT - j.started_at) / span) * (W - padL - padR));
         const by = y + hostPad + item.lane * (laneH + laneGap);
+        const col = stateColor(j.state);
+        const durTxt = fmtDur(item.endT - j.started_at);
+        const showLabel = !isNarrow && w > 54;
         svg += `<g class="tl-bar" data-job="${esc(j.id)}" style="cursor:pointer">
-          <rect x="${x1.toFixed(1)}" y="${by.toFixed(1)}" width="${w.toFixed(1)}" height="${laneH}" rx="2.5" fill="${colorOf(j.state)}" opacity="0.88">
-            <title>${esc(j.id)} (${esc(j.state)}, ${fmtDur(item.endT - j.started_at)})</title>
+          <rect x="${x1.toFixed(1)}" y="${by.toFixed(1)}" width="${w.toFixed(1)}" height="${laneH}" fill="${col}">
+            <title>${esc(j.id)} · ${esc(j.state)} · ${durTxt}</title>
           </rect>
+          ${showLabel ? `<text x="${(x1 + 4).toFixed(1)}" y="${(by + laneH - 4).toFixed(1)}" fill="#ffffff" font-size="8.5" font-weight="700" font-family="ui-monospace,monospace">${esc(durTxt)}</text>` : ""}
         </g>`;
       }
       y += blockH;
-      svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1" />`;
+      svg += `<line x1="0" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--rule)" stroke-width="1" />`;
     }
 
     box.innerHTML = `<svg class="timeline-svg" viewBox="0 0 ${W} ${totalH}">${svg}</svg>`;
@@ -373,7 +490,7 @@
 
   function setStateFilter(next) {
     state.filterState = next;
-    $("state-filters").querySelectorAll(".fbtn").forEach((b) => {
+    $("state-filters").querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", (b.dataset.state || "") === next);
     });
     if (state.overview) renderKpis(state.overview);
@@ -391,48 +508,67 @@
       return true;
     });
 
+    const countEl = $("jobs-count");
+    if (countEl) {
+      countEl.textContent = list.length === (state.jobs || []).length ? `${list.length}` : `${list.length}/${(state.jobs || []).length}`;
+    }
+
     const container = $("jobs-list");
     if (!list.length) {
-      container.innerHTML = `<div class="empty-card">No matching cells.</div>`;
+      container.innerHTML = `<div class="empty-band">No matching cells.</div>`;
       return;
     }
+
     const now = Date.now() / 1000;
     container.innerHTML = list
       .map((j) => {
         const m = j.manifest || {};
         const dur = j.started_at ? (j.finished_at || now) - j.started_at : null;
-        const netTag = m.network === "internet" ? "net" : "offline";
         const rtTag = m.runtime === "container" ? "ctr" : "vm";
-        const deps = (j.after || []).length ? `${j.after.length} dep` : "";
+        const rtCls = m.runtime === "container" ? "rt-ctr-txt" : "rt-vm-txt";
+        const netTag = m.network === "internet" ? "internet" : "offline";
+        const memG = m.memory_mb ? fmtGiB(m.memory_mb) : "-";
         const sel = j.id === state.selectedJobId ? "selected" : "";
-        const resTxt = j.reason && j.reason !== "ok" ? j.reason : (j.exit_code != null && j.exit_code !== 0 ? `exit ${j.exit_code}` : "");
-        const preempt = j.preemptions ? `${j.preemptions} preempt` : "";
-        const memG = m.memory_mb ? `${(m.memory_mb / 1024).toFixed(m.memory_mb % 1024 === 0 ? 0 : 1)}G` : "-";
+        const stCol = stateColor(j.state);
 
-        const parts = [
-          `<span class="kv mono">${esc(j.host || "unassigned")}</span>`,
-          `<span class="kv mono">${rtTag}</span>`,
-          `<span class="kv mono">${m.vcpus ?? "-"}c ${memG}</span>`,
-          `<span class="kv">${netTag}</span>`,
-          `<span class="kv mono">${fmtDur(dur)}</span>`,
-        ];
-        if (deps) parts.push(`<span class="kv">${esc(deps)}</span>`);
-        if (preempt) parts.push(`<span class="kv" style="color:var(--warn)">${esc(preempt)}</span>`);
-        if (resTxt) parts.push(`<span class="kv-reason">${esc(resTxt)}</span>`);
+        const details = [];
+        if ((j.after || []).length) details.push(`${j.after.length} dep`);
+        if (j.preemptions) details.push(`${j.preemptions} preempt`);
+        if (j.reason && j.reason !== "ok") details.push(j.reason);
+        else if (j.exit_code != null && j.exit_code !== 0) details.push(`exit ${j.exit_code}`);
+        const detailTxt = details.join(" · ") || (j.exit_code === 0 ? "exit 0" : "-");
+        const detailCls =
+          j.state === "failed" || j.state === "timed_out"
+            ? "has-err"
+            : j.preemptions
+              ? "has-warn"
+              : "";
 
         return `
-          <button type="button" role="listitem" class="cell-card ${sel}" data-job="${esc(j.id)}">
-            <div class="cc-top">
-              <span class="mono cc-id" title="${esc(j.id)}">${esc(j.id)}</span>
-              ${statePill(j.state)}
-            </div>
-            <div class="cc-meta">${parts.join("")}</div>
+          <button type="button" role="listitem" class="cell-row ${sel}" style="--st-color:${stCol}" data-job="${esc(j.id)}">
+            ${stateLabel(j.state)}
+            <span class="c-id" title="${esc(j.id)}">${esc(j.id)}</span>
+            <span class="c-proj">${esc(j.project || "-")}</span>
+            <span class="c-host">${esc(j.host || "-")}</span>
+            <span class="c-rt ${rtCls}">${rtTag}</span>
+            <span class="c-spec">${m.vcpus ?? "-"}c · ${memG}</span>
+            <span class="c-net">${netTag}</span>
+            <span class="c-dur ta-r">${fmtDur(dur)}</span>
+            <span class="c-detail ${detailCls}" title="${esc(detailTxt)}">${esc(detailTxt)}</span>
+            <span class="cell-mobile-meta">
+              <span>${esc(j.host || "unassigned")}</span>
+              <span class="${rtCls}">${rtTag}</span>
+              <span>${m.vcpus ?? "-"}c ${memG}</span>
+              <span>${netTag}</span>
+              <span>${fmtDur(dur)}</span>
+              ${detailTxt !== "-" ? `<span class="${detailCls}">${esc(detailTxt)}</span>` : ""}
+            </span>
           </button>
         `;
       })
       .join("");
 
-    container.querySelectorAll(".cell-card").forEach((el) => {
+    container.querySelectorAll(".cell-row").forEach((el) => {
       el.addEventListener("click", () => openInspector(el.dataset.job));
     });
   }
@@ -445,28 +581,29 @@
       (refBySha[r.sha256] ||= []).push(r.name);
     }
     const layers = cache.layers || [];
+    const maxBytes = Math.max(1, ...layers.map((l) => Number(l.size_bytes || 0)));
     const container = $("cache-list");
     if (!layers.length) {
-      container.innerHTML = `<div class="empty-card">Image cache is empty.</div>`;
+      container.innerHTML = `<div class="empty-band">Image cache is empty.</div>`;
       return;
     }
     container.innerHTML = layers
       .map((l) => {
         const names = (refBySha[l.sha256] || [])
-          .map((n) => `<span class="pill pill-info mono ref-pill" title="${esc(n)}">${esc(n)}</span>`)
+          .map((n) => `<span class="cache-ref-name" title="${esc(n)}">${esc(n)}</span>`)
           .join("");
         const parentStr = l.parent_sha256 ? l.parent_sha256.slice(0, 12) : "base";
+        const pct = Math.max(2, Math.round((Number(l.size_bytes || 0) / maxBytes) * 100));
         return `
-          <div class="cache-card" role="listitem">
-            <div class="cc-top">
-              <div class="cc-refs">${names || `<span class="muted">(backing layer)</span>`}</div>
-              <span class="mono" style="white-space:nowrap;font-weight:600">${fmtBytes(l.size_bytes)}</span>
+          <div class="cache-row" role="listitem">
+            <div class="cache-refs">${names || `<span class="muted mono">(backing layer)</span>`}</div>
+            <span class="cache-sha">${esc(l.sha256.slice(0, 12))}</span>
+            <span class="cache-sha cache-parent muted">${esc(parentStr)}</span>
+            <span class="cache-size ta-r">${fmtBytes(l.size_bytes)}</span>
+            <div class="cache-bar-track" title="${pct}% of largest layer">
+              <div class="cache-bar-fill" style="width:${pct}%"></div>
             </div>
-            <div class="cc-meta mono">
-              <span class="kv">${esc(l.sha256.slice(0, 12))}</span>
-              <span class="kv">← ${esc(parentStr)}</span>
-              <span class="kv">${fmtRel(l.last_used_at)}</span>
-            </div>
+            <span class="cache-age ta-r">${fmtRel(l.last_used_at)}</span>
           </div>
         `;
       })
@@ -494,7 +631,7 @@
     if (detailRes.ok) {
       const d = await detailRes.json();
       const m = d.manifest || {};
-      $("insp-sub").innerHTML = `${statePill(d.state)} <span class="mono">${esc(d.host || "unassigned")}</span> <span>${esc(d.reason || "")}</span>`;
+      $("insp-sub").innerHTML = `${stateLabel(d.state)} <span class="mono">${esc(d.host || "unassigned")}</span> <span class="muted">${esc(d.reason || "")}</span>`;
       $("insp-meta").innerHTML = `
         <div><strong>Project / Runtime</strong>${esc(d.project)} · <span class="mono">${esc(m.runtime || "vm")}</span></div>
         <div><strong>Resources</strong><span class="mono">${m.vcpus}c · ${m.memory_mb}M · ${m.disk_gb}G</span></div>
@@ -518,6 +655,13 @@
     }
   }
 
+  function updateLiveIndicator(mode) {
+    const el = $("live-status");
+    const lbl = $("live-label");
+    el.className = `live-status is-${mode}`;
+    lbl.textContent = mode.toUpperCase();
+  }
+
   async function refreshAll() {
     try {
       const [ovR, jobsR, cacheR] = await Promise.all([
@@ -531,7 +675,7 @@
       state.cache = cacheR.ok ? await cacheR.json() : null;
 
       if (state.overview.hub_host && $("hub-subtitle")) {
-        $("hub-subtitle").textContent = `Cross-machine VM & container fleet · ${state.overview.hub_host}`;
+        $("hub-subtitle").textContent = state.overview.hub_host;
       }
       renderKpis(state.overview);
       renderWorkers(state.overview.workers || []);
@@ -543,26 +687,23 @@
       }
       const d = new Date();
       $("updated-at").textContent = d.toISOString().slice(11, 19) + "Z";
-      $("live-pill").className = state.live ? "pill pill-ok" : "pill pill-muted";
-      $("live-pill").textContent = state.live ? "● Live" : "Paused";
+      updateLiveIndicator(state.live ? "live" : "paused");
     } catch (e) {
-      $("live-pill").className = "pill pill-err";
-      $("live-pill").textContent = "Offline";
+      updateLiveIndicator("offline");
     }
   }
 
   $("toggle-live").addEventListener("click", () => {
     state.live = !state.live;
     $("toggle-live").textContent = state.live ? "Pause" : "Resume";
-    $("live-pill").className = state.live ? "pill pill-ok" : "pill pill-muted";
-    $("live-pill").textContent = state.live ? "● Live" : "Paused";
+    updateLiveIndicator(state.live ? "live" : "paused");
   });
   $("refresh-now").addEventListener("click", refreshAll);
   $("search-input").addEventListener("input", (e) => {
     state.query = e.target.value;
     renderJobs();
   });
-  $("state-filters").querySelectorAll(".fbtn").forEach((btn) => {
+  $("state-filters").querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => setStateFilter(btn.dataset.state || ""));
   });
   $("insp-close").addEventListener("click", () => {
@@ -570,9 +711,9 @@
     $("inspector").classList.add("hidden");
     renderJobs();
   });
-  document.querySelectorAll(".log-tabs .fbtn").forEach((btn) => {
+  document.querySelectorAll(".log-tabs .tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".log-tabs .fbtn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".log-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.logStream = btn.dataset.stream;
       state.logOffset = 0;

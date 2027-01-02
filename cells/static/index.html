@@ -10,18 +10,22 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <div class="brand-text">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
         <h1>Cells</h1>
-        <p id="hub-subtitle" class="subtitle">Cross-machine VM &amp; container fleet</p>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span id="hub-subtitle" class="brand-sub mono">fleet monitor</span>
       </div>
-    </div>
-    <div class="controls">
-      <span id="live-pill" class="pill pill-ok">● Live</span>
-      <span id="updated-at" class="muted mono updated-at">--:--:--</span>
-      <button id="toggle-live" class="btn" type="button">Pause</button>
-      <button id="refresh-now" class="btn" type="button">Refresh</button>
+      <div class="controls">
+        <span id="live-status" class="live-status is-live">
+          <span class="status-sq" aria-hidden="true"></span>
+          <span id="live-label">LIVE</span>
+        </span>
+        <span id="updated-at" class="mono muted updated-at">--:--:--Z</span>
+        <button id="toggle-live" class="ctrl-btn" type="button">Pause</button>
+        <button id="refresh-now" class="ctrl-btn" type="button">Refresh</button>
+      </div>
     </div>
   </header>
 
@@ -30,43 +34,80 @@
 
     <section class="section">
       <div class="sec-head">
-        <h2>Workers</h2>
-        <span class="muted sec-sub">Live gauges &amp; 24 h telemetry</span>
+        <div class="sec-title-group">
+          <span class="sec-index mono">01</span>
+          <h2>Workers</h2>
+        </div>
+        <span id="workers-summary" class="sec-meta mono">Live capacity &amp; aligned 24h telemetry</span>
       </div>
       <div class="workers-grid" id="workers-grid"></div>
     </section>
 
     <section class="section">
       <div class="sec-head">
-        <h2>Timeline</h2>
-        <span class="muted sec-sub">Non-overlapping runs per host</span>
+        <div class="sec-title-group">
+          <span class="sec-index mono">02</span>
+          <h2>Timeline</h2>
+        </div>
+        <div class="tl-legend mono" aria-label="Timeline legend">
+          <span class="leg-item"><i class="leg-sq leg-run"></i>RUN</span>
+          <span class="leg-item"><i class="leg-sq leg-ok"></i>OK</span>
+          <span class="leg-item"><i class="leg-sq leg-err"></i>FAIL</span>
+          <span class="leg-item"><i class="leg-sq leg-muted"></i>STOP</span>
+        </div>
       </div>
-      <div class="card timeline-card" id="timeline-box"></div>
+      <div class="timeline-band" id="timeline-box"></div>
     </section>
 
     <section class="section" id="cells-section">
       <div class="sec-head jobs-head">
-        <h2>Cells</h2>
+        <div class="sec-title-group">
+          <span class="sec-index mono">03</span>
+          <h2>Cells</h2>
+          <span id="jobs-count" class="sec-count mono"></span>
+        </div>
         <div class="filters">
-          <div class="filter-pills" id="state-filters">
-            <button class="fbtn active" data-state="">All</button>
-            <button class="fbtn" data-state="running">Run</button>
-            <button class="fbtn" data-state="queued">Queue</button>
-            <button class="fbtn" data-state="succeeded">OK</button>
-            <button class="fbtn" data-state="failed">Fail</button>
-            <button class="fbtn" data-state="canceled">Stop</button>
+          <div class="filter-tabs" id="state-filters" role="tablist" aria-label="Filter cells by state">
+            <button class="tab-btn active" data-state="" role="tab">All</button>
+            <button class="tab-btn" data-state="running" role="tab">Run</button>
+            <button class="tab-btn" data-state="queued" role="tab">Queue</button>
+            <button class="tab-btn" data-state="succeeded" role="tab">OK</button>
+            <button class="tab-btn" data-state="failed" role="tab">Fail</button>
+            <button class="tab-btn" data-state="canceled" role="tab">Stop</button>
           </div>
-          <input id="search-input" class="search" type="search" placeholder="Filter ID, project, host…">
+          <input id="search-input" class="search" type="search" placeholder="Filter ID, project, host…" aria-label="Filter cells">
         </div>
       </div>
 
+      <div class="cells-header mono" aria-hidden="true">
+        <span>Status</span>
+        <span>Cell ID</span>
+        <span>Project</span>
+        <span>Host</span>
+        <span>RT</span>
+        <span>Spec</span>
+        <span>Net</span>
+        <span class="ta-r">Duration</span>
+        <span>Detail</span>
+      </div>
       <div class="cells-list" id="jobs-list" role="list"></div>
     </section>
 
     <section class="section" id="cache-section">
       <div class="sec-head">
-        <h2>Image Cache</h2>
-        <span id="cache-summary" class="muted sec-sub">0 layers</span>
+        <div class="sec-title-group">
+          <span class="sec-index mono">04</span>
+          <h2>Image Cache</h2>
+        </div>
+        <span id="cache-summary" class="sec-meta mono">0 refs · 0L · 0 B</span>
+      </div>
+      <div class="cache-header mono" aria-hidden="true">
+        <span>Ref / Layer</span>
+        <span>Digest</span>
+        <span>Parent</span>
+        <span class="ta-r">Size</span>
+        <span>Share</span>
+        <span class="ta-r">Used</span>
       </div>
       <div class="cache-list" id="cache-list" role="list"></div>
     </section>
@@ -75,19 +116,20 @@
   <aside id="inspector" class="inspector hidden" aria-label="Cell details">
     <div class="insp-head">
       <div class="insp-title-wrap">
+        <div class="insp-kicker mono">CELL INSPECTOR</div>
         <h3 id="insp-title" class="mono">cell</h3>
-        <div id="insp-sub" class="muted insp-sub"></div>
+        <div id="insp-sub" class="insp-sub"></div>
       </div>
-      <button id="insp-close" class="btn insp-close" type="button">Close</button>
+      <button id="insp-close" class="ctrl-btn insp-close" type="button">Close</button>
     </div>
     <div id="insp-meta" class="insp-meta"></div>
     <div class="log-bar">
-      <div class="log-tabs">
-        <button class="fbtn active" data-stream="job">job.log</button>
-        <button class="fbtn" data-stream="console">console</button>
-        <button class="fbtn" data-stream="stderr">stderr</button>
+      <div class="log-tabs" role="tablist" aria-label="Log stream">
+        <button class="tab-btn active" data-stream="job" role="tab">job.log</button>
+        <button class="tab-btn" data-stream="console" role="tab">console</button>
+        <button class="tab-btn" data-stream="stderr" role="tab">stderr</button>
       </div>
-      <label class="autoscroll"><input id="log-autoscroll" type="checkbox" checked> Follow</label>
+      <label class="autoscroll mono"><input id="log-autoscroll" type="checkbox" checked> FOLLOW</label>
     </div>
     <pre id="insp-log" class="log-view"></pre>
   </aside>
